@@ -1082,6 +1082,14 @@ function renderStreamFrame(messageId) {
     let frameText = receivedText;
     let frameOffset = 0;
     if (segmentState.hostedSegments) {
+        const observedAt = Date.now();
+        if (segmentState.observedMessageItem !== messageItem || segmentState.hostedObservationDirty
+            || observedAt - (segmentState.sourceObservedAt || 0) >= 200) {
+            segmentState.observedMessageItem = messageItem;
+            segmentState.sourceObservedAt = observedAt;
+            segmentState.hostedObservationDirty = false;
+            refs.observeStreamSource?.(receivedText, messageItem, segmentState.hostedSegments);
+        }
         const messageRoot = contentDiv;
         if (segmentState.hostedRoot !== contentDiv) {
             refs.cleanupStreamContent?.(contentDiv);
@@ -1242,8 +1250,8 @@ function renderStreamFrame(messageId) {
 
     // 工程话题观察独立于 CSS 提取，普通 HTML 不再触发全量保护/AST 扫描。
     const observationNow = Date.now();
-    if (segmentState.observedMessageItem !== messageItem
-        || observationNow - (segmentState.sourceObservedAt || 0) >= 200) {
+    if (!segmentState.hostedSegments && (segmentState.observedMessageItem !== messageItem
+        || observationNow - (segmentState.sourceObservedAt || 0) >= 200)) {
         segmentState.observedMessageItem = messageItem;
         segmentState.sourceObservedAt = observationNow;
         refs.observeStreamSource?.(textForRendering, messageItem);
@@ -2034,6 +2042,7 @@ function appendStreamChunk(messageId, chunkData, context, streamOperationId = nu
         const text = accumulatedStreamText.get(messageId);
         state.hostedSegments ??= text ? [{ content: text }] : [];
         state.hostedSegments.push({ tool_calls: hostedCalls });
+        state.hostedObservationDirty = true;
         const queue = streamingChunkQueues.get(messageId);
         if (queue) queue.length = 0;
         state.queuedChars = 0;
@@ -2301,13 +2310,18 @@ async function projectStreamTerminalInternal(messageId, finishReason, context, f
                     let text = prepared.text;
                     if (prepared.role === 'assistant') {
                         text = refs.prepareAnimationIslands?.(text, messageItem, { terminal: true }) ?? text;
-                        text = refs.processAssistantScopedHtmlContent?.(text, messageItem.id || null, messageItem) ?? text;
+                        text = refs.processAssistantScopedHtmlContent?.(text, messageItem.id || null, messageItem, { observeProjectForge: !Array.isArray(assistantSegments) }) ?? text;
                     }
                     return parseFullStreamContent(text, { messageRole: prepared.role, depth: prepared.depth });
                 };
+                if (Array.isArray(assistantSegments)) refs.observeStreamSource?.(finalFullText, messageItem, assistantSegments);
                 const rawHtml = Array.isArray(assistantSegments)
                     ? renderHostedAssistantSegments(assistantSegments, renderText, contentDiv.ownerDocument)
                     : renderText(finalFullText);
+
+                if ((message?.role || 'assistant') === 'assistant') {
+                    messageItem.dataset.vcpTerminalPersisting = 'true';
+                }
 
                 if (typeof refs.renderPostProcessedHtml === 'function') {
                     await refs.renderPostProcessedHtml(contentDiv, rawHtml, {
@@ -2315,7 +2329,8 @@ async function projectStreamTerminalInternal(messageId, finishReason, context, f
                         message,
                         settings: refs.globalSettingsRef?.get?.(),
                         runHeavy: true,
-                        includeAttachments: true
+                        includeAttachments: true,
+                        allowAutoMermaidRepair: (message?.role || 'assistant') === 'assistant'
                     });
                 } else {
                     // Perform the final, high-quality render using the original global refresh method.
@@ -2326,7 +2341,10 @@ async function projectStreamTerminalInternal(messageId, finishReason, context, f
                     refs.processRenderedContent(contentDiv);
 
                     if (typeof refs.renderMermaidDiagrams === 'function') {
-                        await refs.renderMermaidDiagrams(contentDiv);
+                        await refs.renderMermaidDiagrams(contentDiv, {
+                            messageId,
+                            allowAutoMermaidRepair: (message?.role || 'assistant') === 'assistant'
+                        });
                     }
 
                     // Step 2: Defer TreeWalker-based highlighters to ensure DOM is stable

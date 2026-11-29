@@ -23,6 +23,11 @@ import {
 import { estimateLazyToolRenderLength } from './renderer/lazyToolRenderBudget.js';
 import { createMessageSkeleton, formatMessageTimestamp } from './renderer/domBuilder.js';
 import { createEmoticonUrlFixer } from './renderer/emoticonUrlFixer.js';
+import {
+    normalizePeleSource,
+    patchMessageMermaidContent,
+    repairMermaidDiagram,
+} from './renderer/peleRepair.js';
 import { applyMarkdownPolicy, hasOnlyMarkdownPolicyTokenizer, markdownWorkerOptions } from './renderer/markdownPolicy.js';
 import { createContentPipeline, PIPELINE_MODES } from './renderer/contentPipeline.js';
 import { createContentRuntime } from './chat/contentRuntime.js';
@@ -91,6 +96,8 @@ const ownedStyleElements = new Set();
 const persistedAvatarColorKeys = new Set();
 const scopedCssCache = new Map();
 const ownedAnimationContents = new Set();
+const activeMermaidRepairControllers = new Set();
+const autoRepairedMermaidKeys = new Set();
 function processAnimationsInContent(content, optimizer, animationOptions = {}) {
     if (rendererDisposed) return;
     const controller = processOwnedAnimations(content, optimizer, animationOptions);
@@ -411,9 +418,281 @@ function generateUniqueId() {
  * and then calls the Mermaid API to render them.
  * @param {HTMLElement} container The container element to search within.
  */
-async function renderMermaidDiagrams(container) {
+async function waitForTerminalPersistence(messageDom, timeoutMs = 4000) {
+    if (!messageDom) return;
+    if (messageDom.dataset?.vcpTerminalPersisting === 'true' && !messageDom.dataset?.vcpPersistenceState) {
+        // Allow mainChatStreamConsumer one brief turn to advance from projectTerminal -> setPersistenceState('saving').
+        await new Promise((resolve) => setTimeout(resolve, 30));
+    }
+    if (messageDom.dataset?.vcpPersistenceState !== 'saving') return;
+
+    await new Promise((resolve) => {
+        let settled = false;
+        const finish = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            messageDom.removeEventListener?.('vcp:persistence-settled', finish);
+            resolve();
+        };
+        const timer = setTimeout(finish, timeoutMs);
+        messageDom.addEventListener?.('vcp:persistence-settled', finish, { once: true });
+    });
+}
+
+async function persistRepairedMermaidInHistory({ messageId, originalCode, fixedCode, targetContext, messageDom, isAutoRepair = false, manual = false }) {
+    if (!messageId || !originalCode || !fixedCode) return;
+
+    await waitForTerminalPersistence(messageDom);
+    if (rendererDisposed) return;
+
+    if (messageDom?.dataset?.vcpPersistenceState === 'unsaved') {
+        if (manual) {
+            mainRendererReferences?.uiHelper?.showToastNotification?.(
+                '原消息尚未保存至历史记录，本次图表仅临时显示修复结果；请先重试保存原消息',
+                'warning'
+            );
+        }
+        return;
+    }
+
+    if (messageDom?._vcpMessageModel && messageDom._vcpMessageModel.id === messageId) {
+        const modelPatch = patchMessageMermaidContent(messageDom._vcpMessageModel, originalCode, fixedCode);
+        if (modelPatch.updated) {
+            messageDom._vcpMessageModel = modelPatch.message;
+        }
+    }
+
+    const activeItem = mainRendererReferences?.currentSelectedItemRef?.get?.();
+    const activeTopicId = mainRendererReferences?.currentTopicIdRef?.get?.();
+    if (!targetContext || (activeItem?.id === targetContext.itemId && activeTopicId === targetContext.topicId)) {
+        const currentHistory = [...(mainRendererReferences?.currentChatHistoryRef?.get?.() || [])];
+        const idx = currentHistory.findIndex(m => m && m.id === messageId);
+        if (idx > -1) {
+            const memoryPatch = patchMessageMermaidContent(currentHistory[idx], originalCode, fixedCode);
+            if (memoryPatch.updated) {
+                currentHistory[idx] = memoryPatch.message;
+                mainRendererReferences.currentChatHistoryRef.set(currentHistory);
+            }
+        }
+    }
+
+    if (targetContext?.itemId && targetContext?.topicId && mainRendererReferences?.historyMutationAuthority) {
+        const tryMutateDisk = async () => {
+            let foundInLatest = false;
+            await mainRendererReferences.historyMutationAuthority.mutate({
+                itemId: targetContext.itemId,
+                itemType: targetContext.itemType || 'agent',
+                topicId: targetContext.topicId,
+                category: 'mermaid-repair',
+            }, (latest) => {
+                let changed = false;
+                const next = latest.map((msg) => {
+                    if (!msg || msg.id !== messageId) return msg;
+                    foundInLatest = true;
+                    const patch = patchMessageMermaidContent(msg, originalCode, fixedCode);
+                    if (!patch.updated) return msg;
+                    changed = true;
+                    return patch.message;
+                });
+                return changed ? next : latest;
+            });
+            return foundInLatest;
+        };
+
+        try {
+            const found = await tryMutateDisk();
+            // Auxiliary windows (without vcpPersistenceState) may settle persistTerminal right after DOM projection.
+            if (!found && isAutoRepair && !rendererDisposed) {
+                await new Promise((resolve) => setTimeout(resolve, 150));
+                if (!rendererDisposed) {
+                    await tryMutateDisk();
+                }
+            }
+        } catch (error) {
+            console.warn('[MessageRenderer] Failed to persist repaired Mermaid diagram:', error);
+        }
+    }
+}
+
+function renderMermaidErrorCard(el, { originalCode, errorMessage, messageId, renderSessionId, allowAutoRepair }) {
+    const doc = el.ownerDocument || document;
+    el.classList.add('mermaid-error');
+
+    const header = doc.createElement('div');
+    header.className = 'mermaid-error-header';
+
+    const messageSpan = doc.createElement('span');
+    messageSpan.className = 'mermaid-error-text';
+    messageSpan.textContent = `Pele 图表渲染失败: ${errorMessage}`;
+    header.append(messageSpan);
+
+    const getSettings = () => mainRendererReferences?.globalSettingsRef?.get?.() || {};
+    const repairModel = String(getSettings().mermaidRepairModel || '').trim();
+    const cardMessageDom = el.closest?.('.message-item');
+    const cardMessageId = messageId || cardMessageDom?.dataset?.messageId || '';
+    const isMessageStreaming = Boolean(
+        cardMessageDom?.classList?.contains('streaming')
+        || cardMessageDom?.classList?.contains('thinking')
+        || (cardMessageId && streamManager?.isMessageActive?.(cardMessageId))
+    );
+    let repairBtn = null;
+    let statusLine = null;
+
+    const setStatusText = (text) => {
+        if (!text) {
+            statusLine?.remove();
+            statusLine = null;
+            return;
+        }
+        if (!statusLine) {
+            statusLine = doc.createElement('div');
+            statusLine.className = 'mermaid-repair-status';
+            header.after(statusLine);
+        }
+        statusLine.textContent = text;
+    };
+
+    const runRepair = async ({ manual = false } = {}) => {
+        const messageDom = el.closest?.('.message-item');
+        const resolvedMessageId = messageId || messageDom?.dataset?.messageId || null;
+        if (messageDom?.classList?.contains('streaming')
+            || messageDom?.classList?.contains('thinking')
+            || (resolvedMessageId && streamManager?.isMessageActive?.(resolvedMessageId))) {
+            if (manual) {
+                mainRendererReferences?.uiHelper?.showToastNotification?.('消息仍在生成中，请待完成后再修复图表', 'info');
+            }
+            return;
+        }
+
+        const liveSettings = getSettings();
+        const activeModel = String(liveSettings.mermaidRepairModel || '').trim();
+        if (!activeModel) {
+            if (manual) {
+                repairBtn?.remove();
+                repairBtn = null;
+                const msg = '未选择图表修复模型，请先在全局设置 -> 高级功能中选择模型。';
+                setStatusText(msg);
+                mainRendererReferences?.uiHelper?.showToastNotification?.('请先在全局设置中选择图表修复模型', 'warning');
+            }
+            return;
+        }
+        if (el._vcpMermaidRepairRunning) return;
+
+        el._vcpMermaidRepairRunning = true;
+        if (repairBtn) {
+            repairBtn.disabled = true;
+            repairBtn.textContent = 'AI 修复中...';
+        }
+        setStatusText(manual ? `正在使用 ${activeModel} 修复图表语法...` : `检测到图表语法异常，正使用 ${activeModel} 自动修复...`);
+
+        const controller = new AbortController();
+        el._vcpMermaidRepairAbort = controller;
+        activeMermaidRepairControllers.add(controller);
+
+        const selectedItem = mainRendererReferences?.currentSelectedItemRef?.get?.();
+        const topicId = mainRendererReferences?.currentTopicIdRef?.get?.();
+        const targetContext = selectedItem?.id && topicId
+            ? { itemId: selectedItem.id, itemType: selectedItem.type, topicId }
+            : null;
+
+        try {
+            const result = await repairMermaidDiagram({
+                code: originalCode,
+                errorMessage,
+                settings: liveSettings,
+                signal: controller.signal,
+            });
+
+            if (controller.signal.aborted || rendererDisposed) return;
+            if (renderSessionId !== null && renderSessionId !== undefined && !isRenderSessionActive(renderSessionId)) {
+                return;
+            }
+
+            if (result.ok) {
+                if (el.isConnected) {
+                    el.classList.remove('mermaid-error');
+                    el.dataset.mermaidSource = result.code;
+                    el.innerHTML = result.svg;
+                    enhanceMermaidDiagram(el);
+                }
+                if (resolvedMessageId) {
+                    await persistRepairedMermaidInHistory({
+                        messageId: resolvedMessageId,
+                        originalCode,
+                        fixedCode: result.code,
+                        targetContext,
+                        messageDom,
+                        isAutoRepair: !manual,
+                        manual,
+                    });
+                }
+                return;
+            }
+
+            if (result.reason !== 'aborted') {
+                const failText = `AI 自动修复未通过：${result.error || '请点击重试'}`;
+                setStatusText(failText);
+                if (manual) {
+                    mainRendererReferences?.uiHelper?.showToastNotification?.(failText, 'warning');
+                }
+            }
+        } catch (unexpectedError) {
+            console.error('[MessageRenderer] Unexpected Mermaid AI repair failure:', unexpectedError);
+            const failText = `AI 修复失败：${unexpectedError?.message || '未知错误'}`;
+            setStatusText(failText);
+            if (manual) {
+                mainRendererReferences?.uiHelper?.showToastNotification?.(failText, 'warning');
+            }
+        } finally {
+            el._vcpMermaidRepairRunning = false;
+            if (el._vcpMermaidRepairAbort === controller) {
+                el._vcpMermaidRepairAbort = null;
+            }
+            activeMermaidRepairControllers.delete(controller);
+            if (repairBtn && el.classList.contains('mermaid-error')) {
+                repairBtn.disabled = false;
+                repairBtn.textContent = 'AI 修复';
+            }
+        }
+    };
+
+    if (repairModel && !isMessageStreaming) {
+        repairBtn = doc.createElement('button');
+        repairBtn.type = 'button';
+        repairBtn.className = 'mermaid-repair-btn';
+        repairBtn.textContent = 'AI 修复';
+        repairBtn.title = `使用小模型 (${repairModel}) 修复图表语法`;
+        repairBtn.addEventListener('click', (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            void runRepair({ manual: true });
+        });
+        header.append(repairBtn);
+    }
+
+    const pre = doc.createElement('pre');
+    pre.textContent = originalCode;
+    el.replaceChildren(header, pre);
+
+    if (allowAutoRepair && repairModel && !isMessageStreaming) {
+        const dedupeKey = cardMessageId ? `${cardMessageId}::${hashStringFNV1a(originalCode)}` : '';
+        if (!dedupeKey || !autoRepairedMermaidKeys.has(dedupeKey)) {
+            if (dedupeKey) autoRepairedMermaidKeys.add(dedupeKey);
+            void runRepair({ manual: false });
+        }
+    }
+}
+
+async function renderMermaidDiagrams(container, diagramOptions = {}) {
     const placeholders = Array.from(container.querySelectorAll('.mermaid-placeholder'));
     if (placeholders.length === 0) return;
+
+    const {
+        messageId = null,
+        renderSessionId = null,
+        allowAutoMermaidRepair = false,
+    } = diagramOptions;
 
     // Prepare elements for rendering
     placeholders.forEach(placeholder => {
@@ -453,9 +732,26 @@ async function renderMermaidDiagrams(container) {
             el.innerHTML = svg;
             enhanceMermaidDiagram(el);
         } catch (error) {
+            const normalizedCode = normalizePeleSource(originalCode);
+            if (normalizedCode !== originalCode && typeof window.pele?.render === 'function' && normalizedCode.length <= 100000) {
+                try {
+                    const { svg } = window.pele.render(normalizedCode);
+                    el.dataset.mermaidSource = normalizedCode;
+                    el.innerHTML = svg;
+                    enhanceMermaidDiagram(el);
+                    continue;
+                } catch {
+                    // Fall through to error card & opt-in AI repair using original source.
+                }
+            }
             console.error("Error rendering diagram with Pele:", error);
-            el.classList.add('mermaid-error');
-            el.innerHTML = `<div class="mermaid-error">Pele 图表渲染失败: ${error.message}</div><pre>${escapeHtml(originalCode)}</pre>`;
+            renderMermaidErrorCard(el, {
+                originalCode,
+                errorMessage: error.message || String(error),
+                messageId,
+                renderSessionId,
+                allowAutoRepair: allowAutoMermaidRepair === true,
+            });
         }
     }
 }
@@ -646,6 +942,12 @@ function enhanceMermaidDiagram(mermaidElement) {
 }
 
 function cleanupMermaidViewers(contentDiv) {
+    contentDiv?.querySelectorAll?.('.pele-diagram, .mermaid-error').forEach(el => {
+        if (el._vcpMermaidRepairAbort) {
+            try { el._vcpMermaidRepairAbort.abort(); } catch { /* abort cleanup */ }
+            delete el._vcpMermaidRepairAbort;
+        }
+    });
     contentDiv?.querySelectorAll?.('.mermaid-viewer').forEach(wrapper => {
         wrapper._vcpDisposers?.splice(0).forEach(dispose => {
             try { dispose(); } catch { /* listener already removed */ }
@@ -932,7 +1234,7 @@ function removeOwnedMessageScopeStyle(scopeId) {
 
 function processAssistantScopedHtmlContent(content, scopeId, messageItem = null, options = {}) {
     // This path also receives authoritative visible stream source before CSS extraction.
-    if (options.injectStyles !== false && messageItem) {
+    if (options.observeProjectForge !== false && options.injectStyles !== false && messageItem) {
         const root = messageItem.closest('[data-vcp-projectforge-root]') || mainRendererReferences?.chatMessagesDiv;
         projectForgeTopicSurface.observe(root, { id: messageItem.dataset.messageId, role: 'assistant', content });
     }
@@ -1834,7 +2136,7 @@ async function restoreMessageContent(item, isValid) {
     if (!model) throw new Error('Message no longer belongs to the current projection');
     const prepare = source => {
         const prepared = prepareFinalTextForRender(model.id, source, model.role);
-        const text = model.role === 'assistant' ? processAssistantScopedHtmlContent(prepared.text, item.id, item) : prepared.text;
+        const text = model.role === 'assistant' ? processAssistantScopedHtmlContent(prepared.text, item.id, item, { observeProjectForge: !Array.isArray(model.assistantSegments) }) : prepared.text;
         return { ...prepared, text };
     };
     const valid = () => isValid() && content._vcpRenderRevision === revision && isRenderSessionActive(session);
@@ -1928,6 +2230,11 @@ function disposeRendererListeners() {
 }
 function disposeRendererResources() {
     rendererDisposed = true;
+    for (const controller of [...activeMermaidRepairControllers]) {
+        try { controller.abort(); } catch { /* abort cleanup */ }
+    }
+    activeMermaidRepairControllers.clear();
+    autoRepairedMermaidKeys.clear();
     invalidateRenderSession();
     for (const content of [...ownedAnimationContents]) {
         try { cleanupAnimationsInContent(content); } catch (error) { console.warn('[Animation] renderer cleanup failed:', error); }
@@ -1975,6 +2282,8 @@ function invalidateRenderSession(root = null) {
     if (ownerRoot) {
         // Navigation/teardown must never leave a retained root visually hidden.
         delete ownerRoot.dataset.vcpHistoryPresentation;
+        ownerRoot._vcpHistoryPhase?.spacer.remove();
+        delete ownerRoot._vcpHistoryPhase;
         renderWorkerClient?.cancel(ownerRoot);
         renderTaskOwner.revoke(ownerRoot);
     }
@@ -2131,6 +2440,11 @@ function removeMessageById(messageId, saveHistory = false, root = mainRendererRe
 }
 
 function clearChat(root = mainRendererReferences.chatMessagesDiv) {
+    for (const controller of [...activeMermaidRepairControllers]) {
+        try { controller.abort(); } catch { /* abort cleanup */ }
+    }
+    activeMermaidRepairControllers.clear();
+    autoRepairedMermaidKeys.clear();
     projectForgeTopicSurface.clear(root);
     invalidateRenderSession(root);
     chartEmbedHost?.clear();
@@ -2436,9 +2750,9 @@ function initializeMessageRenderer(refs) {
             contentProcessor.cleanupPreviewsInContent(contentDiv);
             imageHandler.cleanupContent?.(contentDiv);
         },
-        observeStreamSource: (content, messageItem) => {
+        observeStreamSource: (content, messageItem, assistantSegments) => {
             const root = messageItem.closest('[data-vcp-projectforge-root]') || mainRendererReferences.chatMessagesDiv;
-            projectForgeTopicSurface.observe(root, { id: messageItem.dataset.messageId, role: 'assistant', content });
+            projectForgeTopicSurface.observe(root, { id: messageItem.dataset.messageId, role: 'assistant', content, assistantSegments });
         },
         updateStreamScopedCss: (chunks, scopeId, messageItem) => {
             const css = chunks.filter(Boolean).join('\n');
@@ -3011,7 +3325,8 @@ async function renderPostProcessedHtml(contentDiv, rawHtml, options = {}) {
         includeAttachments = true,
         deferHighlights = true,
         processScripts = true,
-        mountStableIslands = false
+        mountStableIslands = false,
+        allowAutoMermaidRepair = false
     } = options;
 
     const messageItem = contentDiv.closest?.('.message-item');
@@ -3125,7 +3440,11 @@ async function renderPostProcessedHtml(contentDiv, rawHtml, options = {}) {
         contentProcessor.processRenderedContent(contentDiv, settings);
     }
     if (!isStillValid()) return;
-    await renderMermaidDiagrams(contentDiv);
+    await renderMermaidDiagrams(contentDiv, {
+        messageId: messageId || message?.id || messageItem?.dataset?.messageId || null,
+        renderSessionId,
+        allowAutoMermaidRepair: allowAutoMermaidRepair === true && (!message || message.role === 'assistant'),
+    });
 
     if (!isStillValid()) return;
 
@@ -3407,7 +3726,7 @@ async function renderMessage(message, isInitialLoad = false, appendToDom = true,
         // --- 深度计算结束 ---
 
         const renderHostedHistory = options => renderHostedAssistantSegments(hostedSegments, source => {
-            let body = processAssistantScopedHtmlContent(source, scopeId, messageItem);
+            let body = processAssistantScopedHtmlContent(source, scopeId, messageItem, { observeProjectForge: false });
             const config = currentSelectedItem?.config || currentSelectedItem;
             if (Array.isArray(config?.stripRegexes)) body = applyFrontendRegexRules(body, config.stripRegexes, message.role, depth);
             return renderMarkdownToHtml(body, options);
@@ -3511,7 +3830,8 @@ async function renderMessage(message, isInitialLoad = false, appendToDom = true,
                 return renderPostProcessedHtml(contentDiv, null, {
                     messageId: message.id, message, settings: globalSettings, renderSessionId,
                     runHeavy: postOptions.runHeavy !== false,
-                    includeAttachments: contentDiv.dataset.vcpAttachmentsProcessed !== 'true'
+                    includeAttachments: contentDiv.dataset.vcpAttachmentsProcessed !== 'true',
+                    allowAutoMermaidRepair: renderContext.allowAutoMermaidRepair === true && message.role === 'assistant'
                 });
             };
             const runPostRenderProcessing = (postOptions = {}) => {
@@ -3892,7 +4212,8 @@ async function renderFullMessage(messageId, fullContent, agentName, agentId, opt
             settings: globalSettings,
             renderSessionId: getActiveRenderSessionId(chatMessagesDiv),
             runHeavy: true,
-            includeAttachments: !!messageFromHistoryForRegex
+            includeAttachments: !!messageFromHistoryForRegex,
+            allowAutoMermaidRepair: options.allowAutoMermaidRepair === true && messageRoleForRender === 'assistant'
         });
         scheduleMessagePretextEstimate(messageId, formattedContent, contentDiv);
     };
@@ -3991,8 +4312,8 @@ function cancelPretextEstimate(contentDiv) {
     pretextEstimateQueues.get(queueOwner)?.jobs.delete(contentDiv);
 }
 
-async function renderFullMessageProjection(messageId, fullContent, agentName, agentId, root = mainRendererReferences.chatMessagesDiv) {
-    return renderFullMessage(messageId, fullContent, agentName, agentId, { persistHistory: false, root });
+async function renderFullMessageProjection(messageId, fullContent, agentName, agentId, root = mainRendererReferences.chatMessagesDiv, options = {}) {
+    return renderFullMessage(messageId, fullContent, agentName, agentId, { ...options, persistHistory: false, root });
 }
 
 function updateMessageContent(messageId, newContent) {
@@ -4021,17 +4342,21 @@ function updateMessageContent(messageId, newContent) {
         clearLargeMessageGuard(messageItem);
         const textToRender = messageInHistory?.role === 'user' ? prepareUserMessageText(originalTextToRender) : originalTextToRender;
         const role = messageInHistory?.role || 'assistant';
+        const segments = role === 'assistant' && reconcileEditedAssistantSegments(messageInHistory?.assistantSegments, newContent);
+        if (Array.isArray(segments)) {
+            const root = messageItem.closest('[data-vcp-projectforge-root]') || mainRendererReferences.chatMessagesDiv;
+            projectForgeTopicSurface.observe(root, { id: messageId, role, content: newContent, assistantSegments: segments });
+        }
         const renderText = source => {
             if (Array.isArray(agentConfigForRegex?.stripRegexes) && messageInHistory) {
                 source = applyFrontendRegexRules(source, agentConfigForRegex.stripRegexes, role, depthForUpdate);
             }
             if (role === 'assistant') {
                 if (!messageItem.id) messageItem.id = generateUniqueId();
-                source = processAssistantScopedHtmlContent(source, messageItem.id, messageItem);
+                source = processAssistantScopedHtmlContent(source, messageItem.id, messageItem, { observeProjectForge: !Array.isArray(segments) });
             }
             return renderMarkdownToHtml(source, { message: messageInHistory, settings: globalSettings, messageRole: role, depth: depthForUpdate });
         };
-        const segments = role === 'assistant' && reconcileEditedAssistantSegments(messageInHistory?.assistantSegments, newContent);
         const rawHtml = Array.isArray(segments)
             ? renderHostedAssistantSegments(segments, renderText, contentDiv.ownerDocument)
             : renderText(textToRender);
@@ -4130,6 +4455,8 @@ async function renderHistory(history, options = {}) {
             batchSize = 10,
             batchDelay = 100
         } = options;
+        const lockHistoryPhase = renderRoot === mainRendererReferences.chatMessagesDiv
+            && history?.length > initialBatch;
 
         // 核心修复：在开始批量渲染前，只等待一次依赖项。
         await emoticonUrlFixer.initialize(mainRendererReferences.electronAPI);
@@ -4144,6 +4471,17 @@ async function renderHistory(history, options = {}) {
             root: options.root || null,
             onFirstBatchMounted: async () => {
                 if (!isRenderSessionActive(renderSessionId)) return;
+                if (lockHistoryPhase) {
+                    const anchor = renderRoot.querySelector(':scope > .message-item');
+                    if (anchor) {
+                        const spacer = renderRoot.ownerDocument.createElement('div');
+                        spacer.className = 'vcp-subpixel-spacer';
+                        spacer.setAttribute('aria-hidden', 'true');
+                        spacer.style.cssText = 'height:0;flex:none;pointer-events:none;overflow-anchor:none';
+                        renderRoot.prepend(spacer);
+                        renderRoot._vcpHistoryPhase = { anchor, spacer, active: true };
+                    }
+                }
                 mainRendererReferences.uiHelper.scrollToBottom();
                 await revealFirstBatch();
                 // A second frame gives the revealed base content a paint
@@ -4176,9 +4514,13 @@ async function renderHistory(history, options = {}) {
         if (!isRenderSessionActive(renderSessionId)) return;
 
         // 最终滚动到底部
-        mainRendererReferences.uiHelper.scrollToBottom();
+        mainRendererReferences.uiHelper.scrollToBottom({ immediate: !!renderRoot._vcpHistoryPhase?.active });
         console.debug(`[MessageRenderer] 所有 ${history.length} 条消息渲染完成`);
     } finally {
+        // Retain the final spacer height until navigation, but stop adjusting it.
+        if (isRenderSessionActive(renderSessionId) && renderRoot._vcpHistoryPhase) {
+            renderRoot._vcpHistoryPhase.active = false;
+        }
         // Empty/error paths fail open; a stale load cannot reveal a newer load.
         if (isRenderSessionActive(renderSessionId)
             && renderRoot.dataset.vcpHistoryPresentation === 'preparing') {
@@ -4262,8 +4604,12 @@ async function renderMessageBatch(messages, scrollToBottom = false, renderSessio
                 fragment.appendChild(el);
             }
             let before = context.prependHistory ? renderRoot.firstChild : null;
-            while (before?.classList?.contains('topic-timestamp-bubble')) before = before.nextSibling;
+            while (before === renderRoot._vcpHistoryPhase?.spacer
+                || before?.classList?.contains('topic-timestamp-bubble')) before = before.nextSibling;
             renderRoot.insertBefore(fragment, before);
+            if (context.prependHistory && renderRoot._vcpHistoryPhase?.active) {
+                mainRendererReferences.uiHelper.scrollToBottom({ immediate: true });
+            }
             for (const el of mounted) batchOwned.delete(el);
             mainRendererReferences.messageCommands.syncNextUiEmptyStateWithMessages?.();
             if (!context.prependHistory) await context.onFirstBatchMounted?.();
@@ -4369,6 +4715,17 @@ const messageRenderer = {
     disposeRootResources,
     createDomRenderer: (root = mainRendererReferences.chatMessagesDiv) => createChatDomRenderer({ root, renderer: messageRenderer }),
     restoreOffscreenMessages: () => offscreenWindow?.restoreAll(),
+    // UTTU: 导出图片前恢复并锁住这几条消息的完整 DOM（离屏回收会清空正文），再补跑延后的重渲染（公式、图表）。
+    holdMessagesForCapture: async (items) => {
+        const release = offscreenWindow ? await offscreenWindow.hold(items) : () => {};
+        try {
+            await Promise.all(items.map(item => item?._vcp_activateHeavy?.()));
+        } catch (error) {
+            release();
+            throw error;
+        }
+        return release;
+    },
     getOffscreenStats: () => offscreenWindow?.getStats() || null,
     getRenderWorkerStats: () => renderWorkerClient?.getStats() || null,
     getLazyToolStats: () => ({ entries: lazyToolContents.size }),

@@ -105,9 +105,16 @@ export function extractAnchors(text) {
 function collectAnchors(messages) {
     const byKind = new Map(ANCHOR_RULES.map(([kind]) => [kind, new Set()]));
     for (const message of messages || []) {
-        const text = stripToolResultBlocks(flattenContent(message?.content));
-        for (const [kind, anchors] of extractAnchors(text)) {
-            for (const anchor of anchors) byKind.get(kind).add(anchor);
+        const sources = [stripToolResultBlocks(flattenContent(message?.content))];
+        if (Array.isArray(message?.tool_calls)) {
+            for (const call of message.tool_calls) {
+                if (typeof call?.function?.arguments === 'string') sources.push(call.function.arguments);
+            }
+        }
+        for (const source of sources) {
+            for (const [kind, anchors] of extractAnchors(source)) {
+                for (const anchor of anchors) byKind.get(kind).add(anchor);
+            }
         }
     }
     return byKind;

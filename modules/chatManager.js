@@ -95,7 +95,7 @@ export const chatManager = (() => {
         return intent?.flowlockLease || null;
     }
 
-    async function prepareStreamCompressionReady({ messageId, context, text, isActive = () => true }) {
+    async function prepareStreamCompressionReady({ messageId, context, text, tool_calls, isActive = () => true }) {
         const isStreamActive = () => !disposed && isActive()
             && streamProjection?.isMessageActive?.(messageId) !== false;
         if (!isStreamActive() || !context?.admissionToken
@@ -115,7 +115,7 @@ export const chatManager = (() => {
             const limit = Number(config?.contextTokenLimit);
             if (Array.isArray(history) && Number.isFinite(limit) && limit > 0) {
                 const effective = effectiveContextHistory(history.filter(message => message.id !== messageId));
-                needed = contextExceedsCompactableBudget([...effective, { role: 'assistant', content: text }], config.systemPrompt || '', limit);
+                needed = contextExceedsCompactableBudget([...effective, { role: 'assistant', content: text, tool_calls }], config.systemPrompt || '', limit);
             }
         }
         if (isStreamActive() && !streamCompactionRequests.has(messageId)) {
@@ -123,7 +123,7 @@ export const chatManager = (() => {
         }
     }
 
-    async function checkStreamContextBudget({ messageId, context, text, cancelStream, isActive = () => true }) {
+    async function checkStreamContextBudget({ messageId, context, text, tool_calls, cancelStream, isActive = () => true }) {
         const isStreamActive = () => !disposed && isActive()
             && streamProjection?.isMessageActive?.(messageId) !== false;
         if (!isStreamActive() || context?.isGroupMessage || context?.groupId
@@ -164,7 +164,7 @@ export const chatManager = (() => {
                     const effective = effectiveContextHistory(history.filter(message => message.id !== messageId));
                     const limit = Number(config?.contextTokenLimit);
                     needsCompression = Number.isFinite(limit) && limit > 0
-                        && contextExceedsCompactableBudget([...effective, { role: 'assistant', content: text }], config.systemPrompt || '', limit * 0.7);
+                        && contextExceedsCompactableBudget([...effective, { role: 'assistant', content: text, tool_calls }], config.systemPrompt || '', limit * 0.7);
                 }
             }
             if (!isStreamActive() || boundaryCheck.cancelled || streamCompactionRequests.has(messageId)
@@ -558,13 +558,31 @@ export const chatManager = (() => {
     const deferredHistorySyncs = new Map();
     const projectingHistoryLoads = new Set();
     const historySyncKey = (itemId, itemType, topicId) => JSON.stringify([itemType, itemId, topicId]);
-    function deferHistorySync(itemId, itemType, topicId) {
-        deferredHistorySyncs.set(historySyncKey(itemId, itemType, topicId), { itemId, itemType, topicId });
+    function deferHistorySync(itemId, itemType, topicId, syncOptions = {}) {
+        const key = historySyncKey(itemId, itemType, topicId);
+        const existing = deferredHistorySyncs.get(key);
+        const autoRepairMessageIds = existing?.autoRepairMessageIds ? new Set(existing.autoRepairMessageIds) : new Set();
+        if (syncOptions?.autoRepairMessageId) autoRepairMessageIds.add(syncOptions.autoRepairMessageId);
+        if (syncOptions?.autoRepairMessageIds) {
+            for (const id of syncOptions.autoRepairMessageIds) autoRepairMessageIds.add(id);
+        }
+        deferredHistorySyncs.set(key, {
+            itemId,
+            itemType,
+            topicId,
+            ...(autoRepairMessageIds.size > 0 ? { autoRepairMessageIds } : {}),
+        });
     }
     async function flushDeferredHistorySync(itemId, itemType, topicId) {
         const key = historySyncKey(itemId, itemType, topicId);
+        const entry = deferredHistorySyncs.get(key);
         if (!deferredHistorySyncs.delete(key) || disposed) return;
-        await syncHistoryFromFile(itemId, itemType, topicId);
+        await syncHistoryFromFile(
+            itemId,
+            itemType,
+            topicId,
+            entry?.autoRepairMessageIds ? { autoRepairMessageIds: entry.autoRepairMessageIds } : {}
+        );
     }
     let lastOpenSaveQueue = Promise.resolve();
     let initialized = false;
@@ -2479,7 +2497,7 @@ export const chatManager = (() => {
                             // If it's the active chat, also update the UI and in-memory state
                             sendHistoryRef.set(finalHistory);
                             notifySendState();
-                            if (renderTarget) renderTarget.renderMessage(assistantMessage);
+                            if (renderTarget) renderTarget.renderMessage(assistantMessage, false, true, null, { allowAutoMermaidRepair: true });
                             if (!persistenceError && !terminal.requiresManualContinuation && !request?.conversation) {
                                 await attemptTopicSummarizationIfNeeded();
                             }
@@ -2791,7 +2809,7 @@ export const chatManager = (() => {
     }
 
 
-    async function syncHistoryFromFile(itemId, itemType, topicId) {
+    async function syncHistoryFromFile(itemId, itemType, topicId, syncOptions = {}) {
         const syncGeneration = ++historySyncGeneration;
         const itemGeneration = itemSelectionGeneration;
         const topicGeneration = topicSelectionGeneration;
@@ -2808,7 +2826,7 @@ export const chatManager = (() => {
         };
         if (!isSyncCurrent()) return;
         if (pendingSendContexts.has(`${itemId}:${topicId}`) || projectingHistoryLoads.has(activeHistoryLoadToken)) {
-            deferHistorySync(itemId, itemType, topicId);
+            deferHistorySync(itemId, itemType, topicId, syncOptions);
             return;
         }
 
@@ -2840,7 +2858,7 @@ export const chatManager = (() => {
         // teardown. Only the still-selected conversation may update its view.
         if (!isSyncCurrent()) return;
         if (pendingSendContexts.has(`${itemId}:${topicId}`) || projectingHistoryLoads.has(activeHistoryLoadToken)) {
-            deferHistorySync(itemId, itemType, topicId);
+            deferHistorySync(itemId, itemType, topicId, syncOptions);
             return;
         }
 
@@ -2905,7 +2923,17 @@ export const chatManager = (() => {
         for (const newMsg of newHistory) {
             if (!oldHistoryMap.has(newMsg.id)) {
                 // Message was ADDED
-                await messageRenderer.renderMessage(newMsg, true); // Update UI without replay animation.
+                const allowAutoMermaidRepair = Boolean(
+                    (syncOptions?.autoRepairMessageId === newMsg.id || syncOptions?.autoRepairMessageIds?.has?.(newMsg.id))
+                    && newMsg.role === 'assistant'
+                );
+                await messageRenderer.renderMessage(
+                    newMsg,
+                    true,
+                    true,
+                    null,
+                    allowAutoMermaidRepair ? { allowAutoMermaidRepair: true } : undefined
+                ); // Update UI without replay animation.
                 if (!isSyncCurrent()) return;
                 historyInMem.push(newMsg); // Update Memory
             }

@@ -11,6 +11,7 @@ const {
     recordOwnerDeletion,
     removeOwnerDeletions,
 } = require('../services/desktopSync/ownerTombstones');
+const { getGroupchatCast } = require('../services/groupchatCast');
 const { optimizePortraitBuffer, withPortraitLock, migratePortraitsUnlocked } = require('../services/portraitOptimizer');
 
 let AGENT_DIR_CACHE; // Cache the agent directory path
@@ -229,7 +230,7 @@ function initialize(context) {
         }
     });
 
-    ipcMain.handle('get-agents', async () => {
+    const getAgents = async () => {
         if (cachedAgents) return cachedAgents;
 
         try {
@@ -325,6 +326,18 @@ function initialize(context) {
             console.error('获取Agent列表失败:', error);
             return { error: error.message };
         }
+    };
+    ipcMain.handle('get-agents', getAgents);
+    ipcMain.handle('get-music-groupchat-cast', async () => {
+        const [agents, avatar] = await Promise.all([
+            getAgents(),
+            fs.stat(USER_AVATAR_FILE).catch(() => null)
+        ]);
+        const cast = await getGroupchatCast(Array.isArray(agents) ? agents : [], USER_DATA_DIR);
+        const selfAvatarUrl = avatar?.isFile()
+            ? `${pathToFileURL(USER_AVATAR_FILE).href}?v=${Math.round(avatar.mtimeMs)}`
+            : null;
+        return { ...cast, selfAvatarUrl };
     });
 
     ipcMain.handle('save-combined-item-order', async (event, orderedItemsWithTypes) => {

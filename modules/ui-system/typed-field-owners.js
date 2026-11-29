@@ -323,7 +323,7 @@ function ensureTypedSettingsService() {
                     code: result?.code,
                     error: result?.error || '设置保存失败',
                     currentRevision: result?.currentRevision,
-                    settings: result?.settings,
+                    ...(result?.settings !== undefined ? { settings: result.settings } : {}),
                 };
             };
             const result = typedSettingsSaveChain.then(run, run);
@@ -745,6 +745,7 @@ const TYPED_FIELD_DEFINITIONS = Object.freeze({
     // The model-selection button still uses the shared legacy modal, but the
     // canonical text value can already use the single typed save owner.
     topicSummaryModel: { path: 'topicSummaryModel', kind: 'string' },
+    mermaidRepairModel: { path: 'mermaidRepairModel', kind: 'string', trimValue: true },
     enableContextCompaction: { path: 'enableContextCompaction', kind: 'boolean' },
     contextCompactionModel: { path: 'contextCompactionModel', kind: 'string', trimValue: true },
     contextCompactionFallbackModel: { path: 'contextCompactionFallbackModel', kind: 'string', trimValue: true },
@@ -958,6 +959,7 @@ function mountTypedFieldOwner(root, form) {
                         coordinator?.setDurableBase?.(typedSettingsBase, typedSettingsRevision);
                         typedSettingsConflict = null;
                         delete form.dataset.vcpSettingsConflict;
+                        coordinator?.clearConflict?.();
                         // Settle the superseded operation before scheduling the
                         // rebased patch; otherwise coordinator.flush() would
                         // wait forever on the original conflict operation.
