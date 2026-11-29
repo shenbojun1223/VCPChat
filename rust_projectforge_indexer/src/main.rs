@@ -23,6 +23,48 @@ mod symbols;
 mod geo;
 mod component;
 mod transport;
+#[cfg(feature = "storage-candidate")]
+mod storage;
+#[cfg(feature = "storage-candidate")]
+mod hub_session;
+#[cfg(feature = "storage-candidate")]
+mod service;
+#[cfg(feature = "storage-candidate")]
+mod edit;
+#[cfg(feature = "storage-candidate")]
+mod text_snapshot;
+#[cfg(feature = "storage-candidate")]
+mod symbol_address;
+#[cfg(feature = "storage-candidate")]
+mod project_path;
+#[cfg(feature = "storage-candidate")]
+mod edit_pipeline;
+#[cfg(feature = "storage-candidate")]
+mod file_replace;
+#[cfg(feature = "storage-candidate")]
+mod file_commit;
+#[cfg(feature = "storage-candidate")]
+mod file_service;
+#[cfg(feature = "storage-candidate")]
+mod commit_journal;
+#[cfg(feature = "storage-candidate")]
+mod line_diff;
+#[cfg(feature = "storage-candidate")]
+mod commit_coordinator;
+#[cfg(feature = "storage-candidate")]
+mod validation;
+#[cfg(feature = "storage-candidate")]
+mod validation_process;
+#[cfg(feature = "storage-candidate")]
+mod edit_service;
+#[cfg(feature = "storage-candidate")]
+mod edit_tickets;
+#[cfg(feature = "storage-candidate")]
+mod service_config;
+#[cfg(feature = "storage-candidate")]
+mod todo_refs;
+#[cfg(feature = "storage-candidate")]
+mod elision;
 
 use std::io::{self, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -163,6 +205,25 @@ fn write_line(out: &mut impl Write, value: &Value) -> io::Result<()> {
 }
 
 fn main() {
+    #[cfg(not(feature = "storage-candidate"))]
+    if std::env::args_os().len() > 1 { eprintln!("storage candidate not enabled"); std::process::exit(2); }
+    #[cfg(feature = "storage-candidate")]
+    {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if !args.is_empty() {
+        if !matches!(args.len(),3|5) || args[0] != "--storage-service" || args[1] != "--db"
+            || (args.len()==5 && args[3]!="--config") {
+            eprintln!("usage: projectforge_indexer [--storage-service --db ABSOLUTE_PATH [--config ABSOLUTE_PATH]]");
+            std::process::exit(2);
+        }
+        let config=if args.len()==5 {Some(Path::new(&args[4]))} else {None};
+        if let Err(error) = service::run(Path::new(&args[2]),config) {
+            eprintln!("[projectforge-storage] {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    }
     let stdout = io::stdout();
     let mut out = stdout.lock();
     let mut languages: Vec<&str> = Lang::ALL.iter().map(|l| l.name()).collect();

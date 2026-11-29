@@ -229,7 +229,7 @@ function installStoreGuards(Store) {
     }
 }
 module.exports = {
-    AvailabilityError, RECEIPT_VERSION, metadataHash, assertAvailable,
+    AvailabilityError, RECEIPT_VERSION, RECEIPT_SCHEMA, metadataHash, assertAvailable,
     migrateExistingReceipts, initializeReceipts, reservedProjectId, installStoreGuards,
     assertPathAvailable, assertExclusiveImportRoot, updatePending,
 };

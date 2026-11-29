@@ -13,17 +13,18 @@ function active(store, projectId) {
     if (!exists(store.db)) return null;
     return store.db.prepare("SELECT * FROM project_update_jobs WHERE project_id=? AND state!='complete'").get(projectId) || null;
 }
-function initialize(store) {
-    const db = store.db;
-    db.transaction(() => {
-        if (!exists(db)) {
-            db.exec(`CREATE TABLE project_update_jobs(
+const UPDATE_SCHEMA = `CREATE TABLE project_update_jobs(
                 request_id TEXT PRIMARY KEY,project_id TEXT NOT NULL REFERENCES projects(id),
                 binding_json TEXT NOT NULL,base_revision INTEGER NOT NULL,revision INTEGER NOT NULL,
                 bundle_hash TEXT NOT NULL,root_json TEXT NOT NULL,local_base BLOB,incoming BLOB,
                 metadata_hash TEXT NOT NULL,plan_json TEXT NOT NULL,
                 state TEXT NOT NULL CHECK(state IN ('planned','applied','complete')),result_json TEXT);
-                CREATE UNIQUE INDEX pf_update_active ON project_update_jobs(project_id) WHERE state!='complete';`);
+                CREATE UNIQUE INDEX pf_update_active ON project_update_jobs(project_id) WHERE state!='complete';`;
+function initialize(store) {
+    const db = store.db;
+    db.transaction(() => {
+        if (!exists(db)) {
+            db.exec(UPDATE_SCHEMA);
             db.prepare('INSERT INTO meta VALUES (?,?)').run('project_updates_version', '1');
         }
         check(db.prepare("SELECT value FROM meta WHERE key='project_updates_version'").get()?.value === '1', 'SCHEMA_VERSION');
@@ -206,4 +207,4 @@ function finish(store, row, binding, { authorize, emit = () => {} }) {
     }).immediate();
     emit('update-complete', { requestId: row.request_id });
 }
-module.exports = { active, prepare, apply, finish };
+module.exports = { UPDATE_SCHEMA, active, prepare, apply, finish };

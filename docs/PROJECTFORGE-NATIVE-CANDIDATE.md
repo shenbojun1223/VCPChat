@@ -1,0 +1,26 @@
+# ProjectForge Rust 存储候选（默认不启用）
+
+日常 VCPChat 仍用原 JS 存储，更新代码不会自动改写工程库。索引器与 Windows x64 候选写入器为两个独立程序。候选 SHA-256：`976a270df22d05f9405e9af19b9dd73455992b133565ddd0c9bea8b7172645b3`。
+
+## 在公司机同步代码
+先确认 `git branch --show-current` 是 `personal/main`，`git remote get-url origin` 指向个人 fork；使用 `git pull --ff-only origin personal/main`，发生本地冲突时停止，不 reset、不清理未跟踪文件。Git 同步代码，不同步 AppData。已安装此仓库依赖的 Windows x64 工作区可运行：
+```powershell
+node --test tests/project-forge-native-handoff.test.cjs
+```
+应显示 pass 1、skipped 0。测试只用回环地址、合成凭据、临时工作区和数据库，不需要生产 Hub、真实凭据或 Rust 工具链。
+
+## 迁移工具与宿主边界
+`nativeStoreCopy.js` 只读取明确指定的旧库，使用 SQLite 在线备份导入全新目录；旧库、默认路径和现用索引器均不替换。未完成 Capture、导入或更新会拒绝。仅在离线副本上试用：
+```powershell
+node VCPDistributedServer/Plugin/ProjectForge/nativeStoreCopy.js D:/scratch/old-copy.db D:/scratch/new-native
+```
+失败的输出不可用于切库。正式切换须停掉旧写入器，用最终一致快照重做并复核；保留旧库，若新库已接收写入，不能简单换回旧库而丢掉增量。
+
+宿主模块 `nativeLeaseWriter.js` 使用正式 HubClient 和私有 stdio；`start / renew / write / handoff(checkpoint) / close` 不暴露给工具调用者。续租由宿主驱动，不跟 Hub 另起一套租约；主动交接顺序为停止准入、排空、确认子进程退出、发布检查点、释放。超时或结果不明不应盲重试；发布前拒绝尚存 prepared 的文件操作。旧的 prepared 记录不会被新持有人自动认领。
+`projectBundle.exportNativeCheckpoint` 在写入器退出后以只读连接产生相同的可携带工程包，沿用磁盘哈希核对。当前集成测试验证：同一 PID 跨初始 TTL 写入、主动交接、Hub 发布/下载、B 物化工程、复制接收库、B 在保留 A 的待办和历史的同一份迁移数据上接续写入。
+
+## 已覆盖 / 未切换
+- 默认客户端不选择候选；不会同时对一个工程库启动 JS 和 Rust 写入器。
+- 这是可独立运行的宿主适配器，不是已经替换 ProjectForgeService 的 GUI、MCP、目录、Capture 或跨机更新的所有调用点。正常客户端仍使用原有自动续租/接管路径。
+- 测试为单机双设备身份，非家机/公司机的实网验收，不证明跨机器文件替换的原子性。持有本地 DB 和工作区访问权的外部进程不受此协议控制。
+- 自行构建：`cargo build --release --locked --features storage-candidate --manifest-path rust_projectforge_indexer/Cargo.toml --bin projectforge_indexer`，将产物作为独立的 projectforge-storage.exe 使用；不要覆盖正在使用的 projectforge_indexer.exe。交付的 binary 不启用 compat-fixture。

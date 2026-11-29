@@ -308,13 +308,34 @@ function decode(bytes, { expectedHash, limits: overrides } = {}) {
 }
 
 function exportProjectBundle(store, projectId, { limits: overrides } = {}) {
-    const limits = limitsOf(overrides);
-    const db = connection(store);
+    return exportRows(connection(store), projectId, overrides, () => store.getProject(projectId), false);
+}
+
+// A handed-off native writer has exited before this call. No JS writer is opened.
+// Keep the legacy import gate strict; native export is read-only and cannot import.
+function exportNativeCheckpoint(dbPath, projectId, {limits: overrides} = {}) {
+    const Database = require('better-sqlite3');
+    const db = new Database(dbPath, {readonly:true, fileMustExist:true});
+    try {
+        return exportRows(db, projectId, overrides, () => {
+            const ver = key => db.prepare('SELECT value FROM meta WHERE key=?').get(key)?.value;
+            check(ver('schema_version')==='2' && ver('service_schema_version')==='5', 'SCHEMA_VERSION', 'Expected native store');
+            const pending = db.prepare("SELECT 1 FROM file_commit_intents WHERE project_id=? AND state='prepared' UNION ALL SELECT 1 FROM file_commit_plans WHERE project_id=? AND state='prepared' LIMIT 1").get(projectId,projectId);
+            check(!pending,'PREPARED_WRITES','Reconcile prepared writes before publishing');
+            const project=db.prepare('SELECT * FROM projects WHERE id=? AND deleted_at IS NULL').get(projectId);
+            return project && (project.availability===undefined || project.availability==='ready') &&
+                !Availability.updatePending(db,projectId) ? project : null;
+        }, true);
+    } finally { db.close(); }
+}
+
+function exportRows(db, projectId, overrides, readProject, readOnly) {
+    const limits=limitsOf(overrides);
     text(projectId, { empty: false });
-    return db.transaction(() => {
-        const project = store.getProject(projectId);
+    const snapshot=db.transaction(() => {
+        const project = readProject();
         check(project, 'NOT_FOUND', 'Unknown, unavailable or deleted project');
-        Availability.assertPathAvailable(db, project.root);
+        if (!readOnly || Object.hasOwn(project,'availability')) Availability.assertPathAvailable(db, project.root);
         const open = db.prepare("SELECT 1 FROM captures WHERE project_id=? AND status!='finished' LIMIT 1").get(projectId);
         check(!open, 'OPEN_CAPTURE', 'Finish all captures before exporting');
         check(path.isAbsolute(project.root), 'UNSAFE_PATH', 'Project root must be explicit and absolute');
@@ -380,7 +401,8 @@ function exportProjectBundle(store, projectId, { limits: overrides } = {}) {
             }
         }
         return { bytes, sha256: verified.sha256 };
-    }).immediate();
+    });
+    return readOnly ? snapshot.deferred() : snapshot.immediate();
 }
 
 function validateProjectBundle(bytes, options) {
@@ -634,6 +656,6 @@ function completeProjectImport(store, bytes, {
 }
 
 module.exports = {
-    exportProjectBundle, validateProjectBundle, readProjectPlanBundle, importProjectBundle, BundleError, DEFAULT_LIMITS,
+    exportNativeCheckpoint, exportProjectBundle, validateProjectBundle, readProjectPlanBundle, importProjectBundle, BundleError, DEFAULT_LIMITS,
     initializeProjectImports, getProjectImportReceipt, importProjectBundleOnce, completeProjectImport,
 };
