@@ -114,7 +114,7 @@ function initialize({ workspaceService = null, subscriptions = null, ipcMain: in
     ipcMain.handle('project-forge:export-report', async (event, projectId) => {
         try {
             const id = localProjectId(projectId);
-            const report = forge().exportReport(id);
+            const report = await forge().exportReport(id);
             const options = {
                 title: '导出工程履历报告',
                 defaultPath: report.filename,

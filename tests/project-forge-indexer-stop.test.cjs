@@ -2,7 +2,8 @@
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 const { test } = require('node:test');
-const { IndexerClient } = require('../VCPDistributedServer/Plugin/ProjectForge/indexerClient.js');
+const path = require('node:path');
+const { IndexerClient, resolveNativePath } = require('../VCPDistributedServer/Plugin/ProjectForge/indexerClient.js');
 
 function fixture(exitCode, signalCode, live = false) {
     const child = Object.assign(new EventEmitter(), { exitCode, signalCode });
@@ -48,4 +49,14 @@ test('stop sends shutdown and waits for a live child', { timeout: 1000 }, async 
     await stopped;
     assert.equal(client.child, null);
     assert.deepEqual(calls, [{ id:0, method:'shutdown' }, 'end']);
+});
+
+test('native executable path unpacks only the app.asar path segment', () => {
+    const base = path.resolve('fixture', 'resources');
+    const binary = path.join('bin', 'projectforge_indexer');
+    const unpacked = path.join(base, 'app.asar.unpacked', binary);
+    assert.equal(resolveNativePath(path.join(base, 'app.asar', binary)), unpacked);
+    assert.equal(resolveNativePath(unpacked), unpacked);
+    const ordinary = path.join(base, 'myapp.asar', binary);
+    assert.equal(resolveNativePath(ordinary), ordinary);
 });

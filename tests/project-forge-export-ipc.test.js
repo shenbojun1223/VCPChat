@@ -30,7 +30,7 @@ function fixture({ cancel = false, writeError = false, exportError = false } = {
                 promises: { async writeFile(...args) { if (writeError) throw new Error('磁盘只读'); writes.push(args); } },
             };
             if (name.endsWith('ProjectForgeService.js')) return {
-                ensureRuntime() {}, gui: { exportReport(id) {
+                ensureRuntime() {}, gui: { async exportReport(id) {
                     if (exportError) throw new Error('工程不存在');
                     exported.push(id);
                     return { filename: '工程履历.md', markdown: '# 完整报告' };
