@@ -2722,3 +2722,5 @@ module.exports = {
         astIgnoreDirs,
     },
 };
+
+module.exports = require('./storageRouter')(module.exports);

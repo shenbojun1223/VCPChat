@@ -134,11 +134,14 @@ class ProjectStore {
         fs.mkdirSync(path.dirname(dbPath), { recursive: true });
         this.dbPath = dbPath;
         this.db = new Database(dbPath);
-        this.db.pragma('journal_mode = WAL');
-        this.db.pragma('foreign_keys = ON');
-        this.db.pragma('synchronous = NORMAL');
         try {
             const hasMeta = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").get();
+            if (hasMeta && this.db.prepare("SELECT 1 FROM meta WHERE key='service_schema_version'").get()) {
+                throw new Availability.AvailabilityError('NATIVE_STORE_OWNED', 'This database belongs to the Rust service; legacy writes are disabled');
+            }
+            this.db.pragma('journal_mode = WAL');
+            this.db.pragma('foreign_keys = ON');
+            this.db.pragma('synchronous = NORMAL');
             const version = hasMeta ? this.db.prepare("SELECT value FROM meta WHERE key='schema_version'").get()?.value : undefined;
             if (version !== undefined && !['1', '2', '3', '4', '5', '6'].includes(version)) {
                 throw new Availability.AvailabilityError('SCHEMA_VERSION', 'Unsupported receiving Forge schema');

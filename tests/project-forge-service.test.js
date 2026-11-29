@@ -13,7 +13,8 @@ const { ProjectServiceClient, MAX_FRAME_BYTES } = require('../VCPDistributedServ
 const { resolveDefaultBinaryPath } = require('../VCPDistributedServer/Plugin/ProjectForge/indexerClient');
 
 const binName = process.platform === 'win32' ? 'projectforge_indexer.exe' : 'projectforge_indexer';
-const deployedBinary = resolveDefaultBinaryPath();
+const deployedBinary = path.join(path.dirname(resolveDefaultBinaryPath()),
+    process.platform === 'win32' ? 'projectforge-storage.exe' : 'projectforge-storage');
 const debugBinary = path.resolve(__dirname, '../rust_projectforge_indexer/target/debug', binName);
 const binaryPath = process.env.PF_SERVICE_BINARY || (fs.existsSync(deployedBinary) ? deployedBinary : debugBinary);
 const requireBinary = process.env.PF_SERVICE_REQUIRE_BINARY === '1';
@@ -583,11 +584,13 @@ test('native host file lifecycle and GUI share the Rust owner', { skip: !hasBina
     const dbPath = path.join(dir, 'pf.db');
     const workspace = { id: 'native-ws', alias: 'native', path: dir, enabled: true };
     const workspaceService = { list: () => [workspace], getActiveWorkspaceId: () => workspace.id };
-    const options = { dbPath, serviceBinaryPath: binaryPath, workspaceService };
+    const options = { config: { PROJECTFORGE_NATIVE_DB_PATH: dbPath }, serviceBinaryPath: binaryPath, workspaceService };
     const changed = [];
     const onChanged = event => changed.push(event);
     forge.events.on('changed', onChanged);
     try {
+        const seed = new ProjectServiceClient({ dbPath, binaryPath });
+        try { await seed.start(); } finally { await seed.close(); }
         await forge._test.resetForTests();
         forge.initialize(options);
         const created = await forge.processToolCall({ command: 'CreateProject', name: 'host native', workspace: 'native', todos: 'wire files' });
@@ -667,11 +670,10 @@ test('native host file lifecycle and GUI share the Rust owner', { skip: !hasBina
         forge.initialize(options);
         assert.equal((await forge.gui.getProject(projectId)).project.id, projectId);
         assert.equal(forge._test.getRuntime().store.db, undefined);
-        // 旧 JS 存储/编辑/票据实现已退役：运行期只剩原生服务所有权。
-        for (const retired of ['store.js', 'engine.js', 'tickets.js']) {
-            assert.equal(fs.existsSync(path.resolve(__dirname, '../VCPDistributedServer/Plugin/ProjectForge', retired)),
-                false, `${retired} 已退役`);
-        }
+        // The fallback still ships for unmigrated installations. Test ownership of
+        // this actual native database, not whether the fallback files exist.
+        const { ProjectStore } = require('../VCPDistributedServer/Plugin/ProjectForge/store');
+        assert.throws(() => new ProjectStore(dbPath), err => err.code === 'NATIVE_STORE_OWNED');
     } finally {
         forge.events.off('changed', onChanged);
         await forge.cleanup();

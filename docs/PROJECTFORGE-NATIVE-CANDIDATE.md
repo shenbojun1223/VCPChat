@@ -21,6 +21,10 @@ node VCPDistributedServer/Plugin/ProjectForge/nativeStoreCopy.js D:/scratch/old-
 
 ## 已覆盖 / 未切换
 - 默认客户端不选择候选；不会同时对一个工程库启动 JS 和 Rust 写入器。
-- 这是可独立运行的宿主适配器，不是已经替换 ProjectForgeService 的 GUI、MCP、目录、Capture 或跨机更新的所有调用点。正常客户端仍使用原有自动续租/接管路径。
+- `ProjectForgeService.js` 是 GUI、插件与 MCP 的共同源码入口。**默认仍用旧库**。显式启用 Rust 时，本地工程列表（含统一列表的本地部分）、待办、编辑与历史走原生服务；这不代表已迁移 Capture 或跨机更新。
+- GUI/分布式插件只在测试或维护窗口的插件 `config.env` 中设置 `PROJECTFORGE_NATIVE_DB_PATH`（已迁移副本的绝对路径）。Electron 另设 `PROJECTFORGE_NODE_EXECUTABLE` 为独立 node.exe 的绝对路径。键缺省才表示不启用；空值、旧库、错误配置都不是回退指令。不要把指向生产文件的工作区用于试写。
+- 独立 MCP 在自己的 JSON 配置中用 `nativeDbPath` 替代 `dbPath`，指向同一迁移库；工作区也要指向同一测试副本。GUI 和 MCP 是独立宿主，**没有并发转发**：已有宿主持库时，另一个会收到 `database service already owned`；先正常关闭原宿主，再由另一端打开。不要另建一个同工作区的库绕开独占锁。
+- Rust 日常模式不启用 Capture、外部执行（Bash/EvalSymbol）、远程目录或自动接管；不向旧 JS 存储回退。旧库与新库之间没有双写或自动追平。生产迁移之前仍须完成需要的本地扩展。
+- 验证独占与交接：`node --test tests/project-forge-native-entry.test.cjs tests/project-forge-native-handoff.test.cjs`。只在标有 `skipped 0` 时视为运行了原生程序。
 - 测试为单机双设备身份，非家机/公司机的实网验收，不证明跨机器文件替换的原子性。持有本地 DB 和工作区访问权的外部进程不受此协议控制。
 - 自行构建：`cargo build --release --locked --features storage-candidate --manifest-path rust_projectforge_indexer/Cargo.toml --bin projectforge_indexer`，将产物作为独立的 projectforge-storage.exe 使用；不要覆盖正在使用的 projectforge_indexer.exe。交付的 binary 不启用 compat-fixture。

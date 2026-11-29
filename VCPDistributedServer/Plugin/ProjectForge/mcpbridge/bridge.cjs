@@ -13,7 +13,7 @@ function loadConfig(filename) {
     if (!filename || !path.isAbsolute(filename)) throw new Error('--config requires an absolute JSON file path');
     const raw = JSON.parse(fs.readFileSync(filename, 'utf8').replace(/^\uFEFF/, ''));
     const allowed = new Set([
-        'workspaces', 'activeWorkspaceId', 'dbPath', 'binaryPath', 'maid',
+        'workspaces', 'activeWorkspaceId', 'dbPath', 'nativeDbPath', 'binaryPath', 'maid',
         'enableEval', 'enablePurge', 'enableBash', 'enableTopic', 'vcpUrl', 'vcpKey',
         'vcpAppDataPath', 'topicReadMode',
     ]);
@@ -36,7 +36,7 @@ function loadConfig(filename) {
     });
     if (!workspaces.some(ws => ws.enabled)) throw new Error('At least one workspace must be enabled');
     if (raw.activeWorkspaceId !== undefined && !workspaces.some(ws => ws.id === raw.activeWorkspaceId && ws.enabled)) throw new Error('activeWorkspaceId must name an enabled workspace');
-    for (const key of ['dbPath', 'binaryPath', 'vcpAppDataPath']) {
+    for (const key of ['dbPath', 'nativeDbPath', 'binaryPath', 'vcpAppDataPath']) {
         if (raw[key] !== undefined && (typeof raw[key] !== 'string' || !path.isAbsolute(raw[key]))) throw new Error(`${key} must be absolute`);
     }
     if (raw.topicReadMode !== undefined && !['auto', 'local', 'http'].includes(raw.topicReadMode)) {
@@ -52,6 +52,7 @@ function loadConfig(filename) {
     }
     const envKey = typeof process.env.VCP_API_KEY === 'string' ? process.env.VCP_API_KEY.trim() : '';
     if (envKey && /[\r\n\0]/.test(envKey)) throw new Error('VCP_API_KEY must not contain newlines or NUL');
+    if (raw.nativeDbPath !== undefined && raw.dbPath !== undefined) throw new Error('Choose nativeDbPath or dbPath, not both');
     const enableTopic = raw.enableTopic === true;
     const vcpKey = raw.vcpKey !== undefined ? raw.vcpKey.trim() : envKey;
     if (enableTopic && !vcpKey) throw new Error('enableTopic requires vcpKey or VCP_API_KEY');
@@ -104,6 +105,7 @@ function createBridge(config, service) {
         searchTool,
         ...(topicClient ? topicTools : []),
     ].filter(tool =>
+        (!config.nativeDbPath || !['Bash', 'EvalSymbol'].includes(tool.command)) &&
         (tool.command !== 'EvalSymbol' || config.enableEval) &&
         (tool.command !== 'PurgeProjects' || config.enablePurge) &&
         (tool.command !== 'Bash' || config.enableBash === true));
@@ -115,7 +117,9 @@ function createBridge(config, service) {
     const promptFile = ['myMCPPrompt.md', 'MCPPrompt.md'].map(f => path.join(__dirname, f)).find(p => fs.existsSync(p));
     const prompt = () => fs.readFileSync(promptFile, 'utf8');
     service.initialize({
-        config: { PROJECTFORGE_DB_PATH: config.dbPath, BASH_ENABLED: config.enableBash === true },
+        config: config.nativeDbPath !== undefined
+            ? { PROJECTFORGE_NATIVE_DB_PATH: config.nativeDbPath }
+            : { PROJECTFORGE_DB_PATH: config.dbPath, BASH_ENABLED: config.enableBash === true },
         ...(config.binaryPath ? { indexerBinaryPath: config.binaryPath } : {}),
         workspaceService: {
             list: () => config.workspaces.map(ws => ({ ...ws })),

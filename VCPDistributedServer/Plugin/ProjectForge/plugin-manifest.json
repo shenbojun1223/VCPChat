@@ -55,6 +55,14 @@
       "description": "SQLite 数据库路径。默认 AppData/ProjectForge/projectforge.db。",
       "default": ""
     },
+    "PROJECTFORGE_NATIVE_DB_PATH": {
+      "type": "string",
+      "description": "可选：已迁移的 Rust 工程库绝对路径。未启用时省略本项；不接受空值，不会自动迁库。"
+    },
+    "PROJECTFORGE_NODE_EXECUTABLE": {
+      "type": "string",
+      "description": "Electron 使用原生存储时所需的独立 Node.js 可执行文件绝对路径。"
+    },
     "MAX_EDIT_FILE_SIZE": {
       "type": "integer",
       "description": "可编辑文本文件的最大字节数。",
