@@ -69,7 +69,34 @@ async function exerciseHandoff(t,{direct=false}={}){
    const replay=await receiveFirst(opts);writers.push(replay);
    assert.equal(fs.readFileSync(p.join(rootB,'handoff.txt'),'utf8'),'from B\n');
    assert.equal(fs.readFileSync(p.join(own,'keep.txt'),'utf8'),'local only');
-   await replay.close();await B.releaseLease(lb);
+   let next;
+   await replay.handoff(async()=>{
+     const checkpoint=exportNativeCheckpoint(dbPath,'pReceived');
+     await B.uploadBundle({projectId:global,bundle:checkpoint.bytes,expectedHash:checkpoint.sha256,lease:lb});
+     next=await B.publishRevision({...lb,requestId:'checkpointB',expectedRevision:1,bundleHash:checkpoint.sha256});
+   });
+   assert.equal(next.revision,2);
+   const returning=await A.acquireLease({projectId:global,requestId:'ownerA-again',ttlMs});
+   try {
+     assert.ok(returning.fence>lb.fence);assert.equal(returning.revision,2);
+     const fresh=await A.downloadRevision(global,next.revision);
+     const {inspectNativeAdvance}=load('./nativeAdvancePlan');
+     const scope={dbPath:files('A.db'),projectId:local,root:rootA,hubId:hub.getHubId(),globalProjectId:global,
+       mappingId:'A',baseRevision:1,baseHash:rev.bundleHash,nextRevision:2,nextHash:next.bundleHash,
+       baseBytes:download.bytes,nextBytes:fresh.bytes,authorize:()=>true};
+     const plan=inspectNativeAdvance(scope);
+     assert.equal(plan.projectId,local);
+     assert.equal(plan.root.root,rootA);
+     assert.deepEqual(plan.files.filter(op=>op.before!==op.after).map(op=>op.path),['handoff.txt']);
+     assert.equal(plan.files[0].after,cr.createHash('sha256').update('from B\n').digest('hex'));
+     const file=p.join(rootA,'handoff.txt');
+     assert.equal(fs.readFileSync(file,'utf8'),'from A\n'); // preview, not a live update
+     fs.writeFileSync(file,'private local edit\n');
+     assert.throws(()=>inspectNativeAdvance(scope),e=>e.code==='DRIFT'||e.code==='LOCAL_CHANGES');
+     assert.equal(fs.readFileSync(file,'utf8'),'private local edit\n');
+     assert.throws(()=>inspectNativeAdvance({...scope,mappingId:'wrong'}),{code:'MAPPING_DRIFT'});
+     assert.throws(()=>inspectNativeAdvance({...scope,authorize:()=>false}),{code:'ADVANCE_UNAUTHORIZED'});
+   } finally { await A.releaseLease(returning); }
    const read=new(load('better-sqlite3'))(dbPath,{readonly:true,fileMustExist:true});
    try{
      assert.deepEqual(read.prepare('SELECT id FROM projects ORDER BY id').pluck().all(),['pOriginal','pReceived']);

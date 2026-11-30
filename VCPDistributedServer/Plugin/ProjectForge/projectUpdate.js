@@ -85,17 +85,8 @@ function entry(store, row, binding, authorize) {
         'UPDATE_GATE_DRIFT');
     return root.root;
 }
-function prepare(store, { projectId, binding, baseRevision, revision, baseBytes, nextBytes, expectedHash, authorize, emit = () => {} }) {
-    const previous = active(store, projectId);
-    if (previous) { entry(store, previous, binding, authorize); return previous; }
-    check(Number.isSafeInteger(baseRevision) && baseRevision >= 1 && Number.isSafeInteger(revision) && revision > baseRevision,
-        'INVALID_ARGUMENT');
-    authorize();
-    const local = C.assertClean(store, projectId, baseBytes);
-    C.assertForward(baseBytes, nextBytes);
-    const next = C.decode(nextBytes, expectedHash), original = C.decode(local.bytes);
-    const project = store.getProject(projectId); check(project, 'MAPPING_DRIFT');
-    const root = identity(project.root);
+// Planning only. Both bundles have already passed the portable path and digest checks.
+function planWorktree(root, original, next) {
     const oldFiles = new Map(original.files.map(f => [f.file_path, f.hash]));
     const nextFiles = new Map(next.files.map(f => [f.file_path, f.hash]));
     // An omitted old tombstone is harmless; omission of an existing old file means deletion.
@@ -116,6 +107,20 @@ function prepare(store, { projectId, binding, baseRevision, revision, baseBytes,
             parent = path.dirname(parent);
         }
     }
+    return plan;
+}
+function prepare(store, { projectId, binding, baseRevision, revision, baseBytes, nextBytes, expectedHash, authorize, emit = () => {} }) {
+    const previous = active(store, projectId);
+    if (previous) { entry(store, previous, binding, authorize); return previous; }
+    check(Number.isSafeInteger(baseRevision) && baseRevision >= 1 && Number.isSafeInteger(revision) && revision > baseRevision,
+        'INVALID_ARGUMENT');
+    authorize();
+    const local = C.assertClean(store, projectId, baseBytes);
+    C.assertForward(baseBytes, nextBytes);
+    const next = C.decode(nextBytes, expectedHash), original = C.decode(local.bytes);
+    const project = store.getProject(projectId); check(project, 'MAPPING_DRIFT');
+    const root = identity(project.root);
+    const plan = planWorktree(root, original, next);
     const oldHash = metadataHash(store.db, projectId), requestId = 'update-' + crypto.randomUUID();
     initialize(store);
     store.db.transaction(() => {
@@ -134,6 +139,51 @@ function verifyFiles(root, plan) {
         check(matches(current, op.after, owner), 'FILE_DRIFT');
     }
 }
+// Store-independent file phase. persist must durably record the complete plan before
+// returning; guard is synchronous and rechecks ownership at each mutation boundary.
+function installPlannedFiles(root, plan, blobs, { guard, persist, installed, staged }) {
+    for (const op of plan) {
+        const file = path.join(root, ...op.path.split('/'));
+        guard();
+        let current = disk(file);
+        if (op.before === op.after) { check(matches(current, op.before, op.beforeId), 'FILE_DRIFT'); continue; }
+        // A rename may have succeeded immediately before process exit. Only our staged inode can claim it.
+        if (op.intent && matches(current, op.after, op.stage?.id)) {
+            op.done = true; persist(plan); continue;
+        }
+        check(!op.done && matches(current, op.before, op.beforeId), 'FILE_DRIFT');
+        if (op.after === null) {
+            op.intent = true; persist(plan);
+            guard(); check(matches(disk(file), op.before, op.beforeId), 'FILE_DRIFT');
+            fs.unlinkSync(file); installed(op.path);
+            op.done = true; persist(plan); continue;
+        }
+        const parent = path.dirname(file);
+        guard(); noLinks(parent); fs.mkdirSync(parent, { recursive: true });
+        if (op.stage?.state === 'ready') {
+            check(matches(disk(op.stage.path), op.after, op.stage.id), 'FILE_DRIFT');
+        } else {
+            check(op.attempts < 16, 'UPDATE_ATTEMPTS_EXHAUSTED');
+            op.attempts++;
+            op.stage = { path: path.join(parent, '.pf-update-' + crypto.randomUUID()), state: 'writing' };
+            persist(plan);
+            guard();
+            const fd = fs.openSync(op.stage.path, 'wx');
+            try { fs.writeFileSync(fd, blobs.get(op.after)); fs.fsyncSync(fd); }
+            finally { fs.closeSync(fd); }
+            op.stage.id = disk(op.stage.path); check(op.stage.id?.hash === op.after, 'HASH_MISMATCH');
+            op.stage.state = 'ready'; persist(plan);
+            staged(op.path);
+        }
+        op.intent = true; persist(plan);
+        guard(); check(matches(disk(file), op.before, op.beforeId), 'FILE_DRIFT');
+        // Same-directory atomic file rename on the supported local Windows filesystem; external writers must be stopped.
+        fs.renameSync(op.stage.path, file);
+        installed(op.path);
+        op.done = true; persist(plan);
+    }
+    verifyFiles(root, plan);
+}
 function apply(store, row, binding, { authorize, emit = () => {} }) {
     const root = entry(store, row, binding, authorize);
     const plan = JSON.parse(row.plan_json);
@@ -144,47 +194,12 @@ function apply(store, row, binding, { authorize, emit = () => {} }) {
     }
     check(row.state === 'planned' && metadataHash(store.db, row.project_id) === row.metadata_hash, 'LOCAL_CHANGES');
     const incoming = C.decode(row.incoming), blobs = new Map(incoming.blobs.map(b => [b.hash, Buffer.from(b.base64, 'base64')]));
-    for (const op of plan) {
-        const file = path.join(root, ...op.path.split('/'));
-        entry(store, row, binding, authorize);
-        let current = disk(file);
-        if (op.before === op.after) { check(matches(current, op.before, op.beforeId), 'FILE_DRIFT'); continue; }
-        // A rename may have succeeded immediately before process exit. Only our staged inode can claim it.
-        if (op.intent && matches(current, op.after, op.stage?.id)) {
-            op.done = true; writePlan(store, row, plan); continue;
-        }
-        check(!op.done && matches(current, op.before, op.beforeId), 'FILE_DRIFT');
-        if (op.after === null) {
-            op.intent = true; writePlan(store, row, plan);
-            entry(store, row, binding, authorize); check(matches(disk(file), op.before, op.beforeId), 'FILE_DRIFT');
-            fs.unlinkSync(file); emit('update-file-installed', { requestId: row.request_id, path: op.path });
-            op.done = true; writePlan(store, row, plan); continue;
-        }
-        const parent = path.dirname(file);
-        entry(store, row, binding, authorize); noLinks(parent); fs.mkdirSync(parent, { recursive: true });
-        if (op.stage?.state === 'ready') {
-            check(matches(disk(op.stage.path), op.after, op.stage.id), 'FILE_DRIFT');
-        } else {
-            check(op.attempts < 16, 'UPDATE_ATTEMPTS_EXHAUSTED');
-            op.attempts++;
-            op.stage = { path: path.join(parent, '.pf-update-' + crypto.randomUUID()), state: 'writing' };
-            writePlan(store, row, plan);
-            entry(store, row, binding, authorize);
-            const fd = fs.openSync(op.stage.path, 'wx');
-            try { fs.writeFileSync(fd, blobs.get(op.after)); fs.fsyncSync(fd); }
-            finally { fs.closeSync(fd); }
-            op.stage.id = disk(op.stage.path); check(op.stage.id?.hash === op.after, 'HASH_MISMATCH');
-            op.stage.state = 'ready'; writePlan(store, row, plan);
-            emit('update-file-staged', { requestId: row.request_id, path: op.path });
-        }
-        op.intent = true; writePlan(store, row, plan);
-        entry(store, row, binding, authorize); check(matches(disk(file), op.before, op.beforeId), 'FILE_DRIFT');
-        // Same-directory atomic file rename on the supported local Windows filesystem; external writers must be stopped.
-        fs.renameSync(op.stage.path, file);
-        emit('update-file-installed', { requestId: row.request_id, path: op.path });
-        op.done = true; writePlan(store, row, plan);
-    }
-    verifyFiles(root, plan);
+    installPlannedFiles(root, plan, blobs, {
+        guard: () => entry(store, row, binding, authorize),
+        persist: value => writePlan(store, row, value),
+        installed: path => emit('update-file-installed', { requestId: row.request_id, path }),
+        staged: path => emit('update-file-staged', { requestId: row.request_id, path }),
+    });
     store.db.transaction(() => {
         entry(store, row, binding, authorize);
         check(metadataHash(store.db, row.project_id) === row.metadata_hash, 'LOCAL_CHANGES');
@@ -207,4 +222,4 @@ function finish(store, row, binding, { authorize, emit = () => {} }) {
     }).immediate();
     emit('update-complete', { requestId: row.request_id });
 }
-module.exports = { UPDATE_SCHEMA, active, prepare, apply, finish };
+module.exports = { UPDATE_SCHEMA, active, prepare, apply, finish, planWorktree, identity, installPlannedFiles, verifyFiles };
