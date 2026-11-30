@@ -28,6 +28,8 @@ mod storage;
 #[cfg(feature = "storage-candidate")]
 mod hub_session;
 #[cfg(feature = "storage-candidate")]
+mod checkpoint_receive;
+#[cfg(feature = "storage-candidate")]
 mod service;
 #[cfg(feature = "storage-candidate")]
 mod edit;
