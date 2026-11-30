@@ -24,13 +24,21 @@ module.exports = function routeStorage(legacy) {
         try {
             if (!useNative) return initialize ? legacy.initialize(options, deps) : legacy.ensureRuntime(options);
             if (!key) throw Error('NATIVE_DB_PATH_REQUIRED');
-            if (config.AUTORESUME_CONFIG_PATH || config.CATALOG_CONFIG_PATH) throw Error('NATIVE_NETWORK_HOST_NOT_ATTACHED');
+            if (config.AUTORESUME_CONFIG_PATH) throw Error('NATIVE_NETWORK_HOST_NOT_ATTACHED');
+            const catalogPath = config.CATALOG_CONFIG_PATH || '';
+            if (Object.hasOwn(slot, 'catalogPath') && slot.catalogPath !== catalogPath) throw Error('FORGE_STORAGE_CHANGE_REQUIRES_CLEANUP');
+            slot.catalogPath = catalogPath;
             const host = nativeHost();
-            return host.ensureRuntime({
+            const state = host.ensureRuntime({
                 ...options, config,
                 workspaceService: options.services?.workspaceService || options.workspaceService || deps.workspaceService,
                 logger: options.logger || deps.vcpLogFunctions,
             });
+            if (state.catalogReady && !slot.catalogReady) {
+                slot.catalogReady = state.catalogReady;
+                slot.catalogReady.catch(err => { slot.error = err; });
+            }
+            return initialize && state.catalogReady ? state.catalogReady : state;
         } catch (err) {
             if (useNative) slot.error = err;
             throw err;
@@ -78,12 +86,14 @@ module.exports = function routeStorage(legacy) {
             if (!selected && !closing && ['whenConfiguredReady', 'whenAutoResumeReady', 'catalogStatus', 'autoResumeStatus'].includes(name)) {
                 return legacy[name](...args);
             }
+            if (selected?.error && selected.catalogReady && name === 'catalogStatus') return native.catalogStatus();
             const host = current();
             if (host === legacy) return legacy[name](...args);
             const disabled = { phase: 'disabled', writable: false };
-            if (name === 'whenConfiguredReady' || name === 'whenAutoResumeReady') return Promise.resolve(disabled);
+            if (name === 'whenConfiguredReady') return host.whenConfiguredReady();
+            if (name === 'whenAutoResumeReady') return Promise.resolve(disabled);
             if (name === 'autoResumeStatus') return disabled;
-            if (name === 'catalogStatus') return { read: false, publisher: { phase: 'disabled' } };
+            if (name === 'catalogStatus') return host.catalogStatus();
             return unavailable(name);
         };
     }

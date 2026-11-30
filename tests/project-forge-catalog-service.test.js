@@ -447,3 +447,108 @@ test('real Forge create and edit automatically publish gzip snapshots to indepen
         assert.equal(f.hub.db.prepare('SELECT count(*) n FROM hub_lease_requests').get().n, 0);
     } finally { await reader.stop(); }
 });
+
+test('native daily catalog: real Hub, local/remote ID collision, stale reads and no write lease', async t => {
+    const f = await fixture(t, { publish: false });
+    // Fixture setup only: convert the seeded temporary local DB, never a live installation.
+    const { copyToNative } = require(path.join(plugin, 'nativeStoreCopy'));
+    const { dbPath } = await copyToNative({ source: f.dbPath, newDirectory: path.join(f.root, 'native') });
+    f.catalog.publish({ sourceId: 'plans-A', deviceId: 'service-A', expectedVersion: 0,
+        requestId: 'native-read-catalog', records: remoteInventory(f.seeded.id) });
+    const options = { ...f.options, config: { ...f.options.config, PROJECTFORGE_NATIVE_DB_PATH: dbPath } };
+    await f.forge.initialize(options);
+    assert.equal(f.forge.catalogStatus().read, true);
+    assert.equal((await f.forge.whenConfiguredReady()).publisher.phase, 'disabled');
+    const first = await f.forge.gui.listUnifiedProjects();
+    assert.equal(first.catalog.phase, 'online');
+    assert.equal(first.projects.length, 2);
+    const remote = first.projects.find(p => p.catalog?.remote);
+    assert.ok(remote.id.startsWith('remote:'));
+    assert.equal(remote.rootInfo.writable, false);
+    assert.equal(remote.catalog.localProjectId, f.seeded.id);
+    assert.equal((await f.forge.gui.getUnifiedProject(f.seeded.id)).project.id, f.seeded.id);
+    assert.equal((await f.forge.gui.getUnifiedProject(remote.id)).todos[0].title, '服务器待办');
+    const rt = f.forge._test.getRuntime(), pid = rt.client.child.pid;
+    assert.equal(rt.store.db, undefined);
+    assert.equal(rt.dbPath, fs.realpathSync(dbPath));
+    await assert.rejects(f.forge.gui.getRemoteCode(f.seeded.id, {}), /REMOTE_PROJECT_REQUIRED/);
+    await f.server.close();
+    const offline = await f.forge.gui.listUnifiedProjects();
+    assert.equal(offline.catalog.phase, 'offline');
+    assert.equal(offline.projects.find(p => p.id === remote.id).catalog.stale, true);
+    assert.equal((await f.forge.gui.getUnifiedProject(remote.id)).project.catalog.stale, true);
+    assert.equal(rt.client.child.pid, pid);
+    assert.equal(f.hub.db.prepare('SELECT count(*) n FROM hub_lease_requests').get().n, 0);
+    assert.equal(fs.existsSync(f.journalPath), false);
+    await f.forge.cleanup();
+    assert.equal(rt.catalog.closed, true);
+});
+
+test('native publisher snapshots the Rust DB read-only and publishes changes from normal entry calls', async t => {
+    const f = await fixture(t, { publish: true, codeSharing: true });
+    const { dbPath } = await require(path.join(plugin, 'nativeStoreCopy')).copyToNative({
+        source: f.dbPath, newDirectory: path.join(f.root, 'native'),
+    });
+    const opts = { ...f.options, config: { ...f.options.config, PROJECTFORGE_NATIVE_DB_PATH: dbPath } };
+    const started = f.forge.initialize(opts);
+    assert.equal(f.forge.initialize(opts), started);
+    await started;
+    const rt = f.forge._test.getRuntime();
+    assert.equal(rt.catalogReader.readonly, true);
+    assert.equal(rt.store.db, undefined);
+    assert.equal(f.forge.catalogStatus().publisher.phase, 'watching');
+    assert.equal(f.catalog.get('plans-A').snapshot.list().items[0].localProjectId, f.seeded.id);
+    const result = await f.forge.processToolCall({ command:'CreateProject', workspace:'fixture',
+        dir:'native-plan', name:'native catalog plan', todos:'check publication', maid:'Kerr' });
+    const id = result.details.project.id;
+    await f.forge.processToolCall({command:'CreateFile',projectId:id,path:'hello.txt',
+        content:'one native writer\n',reason:'catalog fixture',maid:'Kerr'});
+    await until(() => {
+        const source = f.catalog.get('plans-A');
+        if (!source.snapshot.list().items.some(row => row.localProjectId === id)) return false;
+        const pin = {version:source.version,digest:source.digest,localProjectId:id};
+        const item = f.catalog.getEngineering('plans-A',pin).files?.items.find(row=>row.file_path==='hello.txt');
+        return item && f.catalog.getCode('plans-A',{...pin,node:item.last_node}).file.after.text === 'one native writer\n';
+    });
+    const list = await f.forge.gui.listUnifiedProjects();
+    assert.equal(list.catalog.phase, 'online');
+    assert.deepEqual(list.projects.map(x=>x.id).sort(),[f.seeded.id,id].sort());
+    assert.equal(f.hub.db.prepare('SELECT count(*) n FROM hub_lease_requests').get().n,0);
+    await f.forge.cleanup();
+    assert.equal(rt.catalogReader.open,false);
+    assert.equal(rt.catalog.journal.db,null);
+    assert.equal(rt.catalog.publisher.timer,null);
+});
+
+test('native publisher cannot use the Rust business DB as its publication journal', async t => {
+    const f = await fixture(t, { publish: true });
+    const { dbPath } = await require(path.join(plugin, 'nativeStoreCopy')).copyToNative({
+        source:f.dbPath,newDirectory:path.join(f.root,'native'),
+    });
+    const cfg = JSON.parse(fs.readFileSync(f.configPath,'utf8'));
+    cfg.publish.journalPath = dbPath;
+    fs.writeFileSync(f.configPath,JSON.stringify(cfg));
+    await assert.rejects(f.forge.initialize({...f.options,
+        config:{...f.options.config,PROJECTFORGE_NATIVE_DB_PATH:dbPath}}), /CATALOG_JOURNAL_CONFLICT/);
+    assert.equal(f.catalog.get('plans-A'),null);
+    assert.equal(f.forge.catalogStatus().publisher.phase,'blocked');
+});
+
+
+test('native catalog: occupied DB prevents second publisher, tool fallback and journal creation', async t => {
+    const f = await fixture(t, { publish: true });
+    const { dbPath } = await require(path.join(plugin, 'nativeStoreCopy')).copyToNative({
+        source:f.dbPath,newDirectory:path.join(f.root,'native'),
+    });
+    const { ProjectServiceClient } = require(path.join(plugin,'serviceClient'));
+    const owner = new ProjectServiceClient({dbPath});
+    try {
+        await owner.start();
+        const opts = {...f.options,config:{...f.options.config,PROJECTFORGE_NATIVE_DB_PATH:dbPath}};
+        await assert.rejects(f.forge.initialize(opts), /already owned/i);
+        await assert.rejects(async()=>f.forge.processToolCall({command:'ListProjects'}),/already owned/i);
+        assert.equal(fs.existsSync(f.journalPath),false);
+        assert.equal(f.catalog.get('plans-A'),null);
+        assert.equal((await owner.request('store.info',{})).singleWriter,true);
+    } finally { await owner.close(); }
+});

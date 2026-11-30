@@ -8,7 +8,7 @@ const { collectCatalog } = require('./catalogCollect');
 // Host owns this adapter, not the renderer. The business Store and event bus
 // are borrowed; stop() must finish BEFORE the host closes the business Store.
 class CatalogHost {
-    constructor({ config, getStore, authorize, events } = {}) {
+    constructor({ config, getStore, authorize, events, assertOwner } = {}) {
         check(config && typeof config.read === 'boolean' && config.client);
         check(config.read || config.publish);
         this.client = config.client;
@@ -43,9 +43,12 @@ class CatalogHost {
             check(!enabled || sharing(), 'FORBIDDEN');
             return enabled;
         };
-        const collect = () => collectCatalog(store, {
-            sourceId, authorize, engineeringDetails: sharing(), codeSnapshots: codeSharing(),
-        });
+        const collect = () => {
+            assertOwner?.();
+            return collectCatalog(store, {
+                sourceId, authorize, engineeringDetails: sharing(), codeSnapshots: codeSharing(),
+            });
+        };
         // Fail before creating the journal when the sharing scope is incomplete.
         // A transient BUSY state is retried by the publisher instead.
         try { collect(); } catch (error) { if (error.code !== 'BUSY') throw error; }

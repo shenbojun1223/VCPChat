@@ -10,6 +10,7 @@ const { RustProjectStore } = require('./rustStore');
 const { createNativeService } = require('./nativeService');
 const ES = require('./evalSymbol');
 const A = require('./args');
+const catalog = require('./nativeCatalog');
 
 /* Explicit native selection never derives a default database path. */
 const events = new EventEmitter();
@@ -47,7 +48,9 @@ async function dispose(state) {
     // 整份测试文件会被文件级超时 SIGKILL。
     let closeError = null;
     try {
-        await closeService(state);
+        try { await state.catalog?.stop(); } finally {
+            try { state.catalogReader?.close(); } finally { await closeService(state); }
+        }
     } catch (error) {
         closeError = error;
     }
@@ -108,9 +111,22 @@ function initialize(options = {}) {
     // The read-only schema probe is closed. The writer starts on the first awaited call,
     // after all requests and shutdown of the previous instance have settled.
     if (!Number.isSafeInteger(state.queryConcurrency) || state.queryConcurrency < 1) throw new Error('QUERY_MAX_CONCURRENCY must be a positive integer');
+    const catalogConfig = catalog.load(config.CATALOG_CONFIG_PATH);
+    state.catalog = catalogConfig && !catalogConfig.publish ? catalog.open(catalogConfig, state, events) : null;
     stopActive(previous);
     state.previousClosed = enqueue(() => dispose(previous));
     runtime = state;
+    if (catalogConfig?.publish) {
+        state.catalogReady = enqueue(async () => {
+            if (runtime !== state) return;
+            await ready(state);
+            if (runtime !== state) return;
+            state.catalog = catalog.open(catalogConfig, state, events);
+            await state.catalog.start();
+            return state.catalog.status();
+        });
+        state.catalogReady.catch(() => { state.catalogStartFailed = true; });
+    }
     return state;
 }
 
@@ -235,13 +251,12 @@ const gui = Object.fromEntries([
     return MUTATING_GUI.has(name) ? projectLane(state, name === 'revertFileChange' ? args[0]?.projectId : args[0], run) : run();
 }]));
 
-gui.listUnifiedProjects = async function listUnifiedProjects(options = {}) {
-    const local = await gui.listProjects({ includeDeleted: true });
-    return {
-        projects: require('./catalogView').mergeCatalog(local, [], options),
-        catalog: { phase: 'disabled', cached: false, error: null },
-    };
-};
+Object.assign(gui, catalog.views(gui, ensureRuntime, () => runtime));
+
+function catalogStatus() {
+    if (runtime?.catalogStartFailed) return { read: false, publisher: { phase: 'blocked' }, error: 'CATALOG_START_FAILED' };
+    return runtime?.catalog?.status() || { read: false, publisher: { phase: 'disabled' } };
+}
 
 function cleanup() {
     const state = runtime;
@@ -259,6 +274,7 @@ function astIgnoreDirs() {
 }
 
 module.exports = {
-    initialize, ensureRuntime, processToolCall, cleanup, gui, events,
+    initialize, ensureRuntime, processToolCall, cleanup, gui, events, catalogStatus,
+    whenConfiguredReady: () => runtime?.catalogReady || Promise.resolve(catalogStatus()),
     _test: { resetForTests: cleanup, getRuntime: () => runtime, astIgnoreDirs },
 };
