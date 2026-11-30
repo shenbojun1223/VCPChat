@@ -26,6 +26,31 @@ fn remember(map: &mut HashMap<i64, i64>, row: &Value, dest: i64) -> Result<()> {
 }
 fn digest(v: &[u8]) -> String {format!("{:x}", Sha256::digest(v))}
 
+#[path = "checkpoint_advance.rs"]
+pub(crate) mod advance;
+
+fn retain_blobs(tx: &Connection, data: &Value) -> Result<()> {
+    let mut total=0usize;
+    for b in list(data,"blobs")?{
+        let h=text(b,"hash")?;let n=b["size"].as_u64().filter(|n|*n<=8*1024*1024).ok_or("blob limit")? as usize;
+        total+=n;if total>64*1024*1024{return Err("blob total".into())}
+        let enc=b["base64"].as_str().ok_or("blob bytes")?;
+        if enc.len()!=4*n.div_ceil(3){return Err("blob length".into())}
+        let raw=STANDARD.decode(enc)?;if raw.len()!=n||digest(&raw)!=h{return Err("blob digest".into())}
+        let existing:Option<(i64,usize)>=tx.query_row("SELECT size,length(data) FROM blobs WHERE hash=?",[h],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        if let Some((size,compressed))=existing{
+            if size!=n as i64||compressed>9*1024*1024{return Err("destination blob mismatch".into())}
+            let packed:Vec<u8>=tx.query_row("SELECT data FROM blobs WHERE hash=?",[h],|r|r.get(0))?;
+            let mut out=Vec::new();GzDecoder::new(packed.as_slice()).take(n as u64+1).read_to_end(&mut out)?;
+            if out!=raw{return Err("destination blob mismatch".into())}
+        }else{
+            let mut z=GzEncoder::new(Vec::new(),Compression::default());z.write_all(&raw)?;
+            tx.execute("INSERT INTO blobs(hash,size,data) VALUES(?,?,?)",params![h,n as i64,z.finish()?])?;
+        }
+    }
+    Ok(())
+}
+
 // binding is a trusted host record (NOT bundle input). Receipt identity is independent of
 // current mutable history: a replay never rolls back legitimate later work on the receiver.
 pub(crate) fn commit_first_receive(db: &mut Connection, request: &str, binding: &Value,
@@ -79,24 +104,7 @@ pub(crate) fn commit_first_receive(db: &mut Connection, request: &str, binding: 
         json_extract(?6,'$.name'),json_extract(?6,'$.status'),json_extract(?6,'$.report'),json_extract(?6,'$.created_by'),
         json_extract(?6,'$.deleted_by'),json_extract(?6,'$.report_by'),json_extract(?6,'$.created_at'),json_extract(?6,'$.updated_at')",
         params![id,root,workspace,binding["workspaceId"].as_str(),binding["subpath"].as_str().unwrap_or(""),project])?;
-    let mut total=0usize;
-    for b in list(&data,"blobs")?{
-        let h=text(b,"hash")?;let n=b["size"].as_u64().filter(|n|*n<=8*1024*1024).ok_or("blob limit")? as usize;
-        total+=n;if total>64*1024*1024{return Err("blob total".into())}
-        let enc=b["base64"].as_str().ok_or("blob bytes")?;
-        if enc.len()!=4*n.div_ceil(3){return Err("blob length".into())}
-        let raw=STANDARD.decode(enc)?;if raw.len()!=n||digest(&raw)!=h{return Err("blob digest".into())}
-        let existing:Option<(i64,usize)>=tx.query_row("SELECT size,length(data) FROM blobs WHERE hash=?",[h],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-        if let Some((size,compressed))=existing{
-            if size!=n as i64||compressed>9*1024*1024{return Err("destination blob mismatch".into())}
-            let packed:Vec<u8>=tx.query_row("SELECT data FROM blobs WHERE hash=?",[h],|r|r.get(0))?;
-            let mut out=Vec::new();GzDecoder::new(packed.as_slice()).take(n as u64+1).read_to_end(&mut out)?;
-            if out!=raw{return Err("destination blob mismatch".into())}
-        }else{
-            let mut z=GzEncoder::new(Vec::new(),Compression::default());z.write_all(&raw)?;
-            tx.execute("INSERT INTO blobs(hash,size,data) VALUES(?,?,?)",params![h,n as i64,z.finish()?])?;
-        }
-    }
+    retain_blobs(&tx,&data)?;
     let(mut todos,mut batches,mut nodes)=(HashMap::new(),HashMap::new(),HashMap::new());
     for row in list(&data,"todos")?{
         tx.execute("INSERT INTO todos(project_id,seq,title,status,note,updated_by,updated_at)
