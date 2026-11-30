@@ -24,12 +24,13 @@ class ServiceError extends Error {
 }
 
 class ProjectServiceClient {
-    constructor({ dbPath, configPath = null, binaryPath = candidateBinary(), onChallenge = null, timeoutMs = 15_000, startupMs = 10_000, spawnProcess = spawn } = {}) {
+    constructor({ dbPath, configPath = null, binaryPath = candidateBinary(), onChallenge = null, onReturnReserved = null, timeoutMs = 15_000, startupMs = 10_000, spawnProcess = spawn } = {}) {
         if (!dbPath || !path.isAbsolute(dbPath)) throw new ServiceError('Absolute dbPath required', 'INVALID_PATH');
         for (const value of [timeoutMs, startupMs]) {
             if (!Number.isSafeInteger(value) || value < 1) throw new ServiceError('Positive integer timeout required', 'INVALID_TIMEOUT');
         }
         this.onChallenge = onChallenge;
+        this.onReturnReserved = onReturnReserved;
         this.exitPromise = null;
         this.spawnProcess = spawnProcess;
         if (configPath !== null && (typeof configPath !== 'string' || !path.isAbsolute(configPath))) {
@@ -65,7 +66,7 @@ class ProjectServiceClient {
             });
             this.child = child;
             this.exitPromise = new Promise(done => child.once("close", done));
-            let challenged = false;
+            let challenged = false, returnAdmitted = false, returnSent = false;
             let settled = false;
             let chunks = [];
             let bytes = 0;
@@ -100,7 +101,15 @@ class ProjectServiceClient {
                         }).catch(() => fail(new ServiceError('Lease handshake rejected', 'LEASE_HANDSHAKE')));
                         return;
                     }
-                    if ((this.onChallenge && !challenged) || message.type !== 'ready' || message.service !== 'projectforge-storage' ||
+                    if (message.type === 'returnReserved' && challenged && this.onReturnReserved && !returnAdmitted) {
+                        returnAdmitted = true;
+                        Promise.resolve().then(() => this.onReturnReserved(message, () => !this.closed && this.child === child))
+                            .then(grant => {
+                                if (!this.closed && this.child === child) {returnSent = true; child.stdin.write(JSON.stringify(grant) + '\n');}
+                            }).catch(() => fail(new ServiceError('Return phase not confirmed; inspect its durable job', 'RETURN_NOT_CONFIRMED')));
+                        return;
+                    }
+                    if ((this.onReturnReserved && !returnSent) || (this.onChallenge && !challenged) || message.type !== 'ready' || message.service !== 'projectforge-storage' ||
                         message.protocolVersion !== 1 || message.maxFrameBytes !== MAX_FRAME_BYTES ||
                         !message.capabilities?.includes('operationStatus')) {
                         fail(new ServiceError('Storage protocol mismatch', 'PROTOCOL_MISMATCH'));

@@ -35,3 +35,8 @@ node VCPDistributedServer/Plugin/ProjectForge/nativeStoreCopy.js D:/scratch/old-
 - `nativeFirstReceive.receiveFirst` 使用本地工作区策略、Hub 已发布修订和私有 Rust 启动握手；不向 GUI/MCP 暴露导入 RPC。已占用的库不会触发文件发布。工作树发布后再核验，Rust 在一个事务里写入工程、ID 映射后的历史、写权绑定和收据，并在提交前复查 fence/时限。断在发布与提交之间时保留作业，须用同一请求和上下文复核，不能覆盖已有目录。
 - **首收不是增量更新**：已接收的工程不能再当新工程导入。完全相同的已完成请求可以恢复写入器，但不会覆盖后续编辑。日志、绑定或 Hub 修订冲突须停下核对。
 - 测试使用新编译的 storage-candidate；设置 `PF_CANDIDATE_TEST_BINARY` 为该可执行文件的绝对路径，再跑 `node --test tests/project-forge-native-handoff.test.cjs`，应看到两条用例通过。未设置时仅运行旧交接基线。随库的生产二进制未因本源码改动替换。此处不证明已有工程追平修订、日常自动续租，或两台物理设备的交班。
+
+## 原工程回程（源码候选；未部署，尚未接入日常自动交班）
+- B 发布后，A 的受信宿主用 `nativeReturnUpdate.advanceNative` 校验 Hub 修订、写租约、工作区及原工程绑定。文件和元数据以已知基线做快进比较；拒绝 A 的未交班修改和未跟踪文件碰撞。保留 A 的工程 ID、已有历史 ID 和无关文件，不创建新工程。
+- Rust 持独占锁，在文件替换前登记持久更新标记；文件操作进度记在工程库旁独立的 `.return-journal.db`。故障后，保留数据库、工作树和日志，使用原请求及同一修订恢复。不可删标记、删日志或切回旧程序。元数据、回执和解除标记在一次事务内提交。此协议要求所有参与写入器均为支持回程门禁的版本，并在维护期间停止外部文件写入；SQLite 与文件系统并非一笔原子事务。
+- 使用匹配的候选 Rust 程序跑 `tests/project-forge-native-handoff.test.cjs` 的 A → B → A 回环用例。它核对回程的完整检查点语义、不同本地 ID、提交前中断及已完成请求重放。此证据不是 GUI 自动接管、生产部署或两台物理机器的验收。

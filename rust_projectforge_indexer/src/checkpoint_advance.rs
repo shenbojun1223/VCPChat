@@ -74,6 +74,82 @@ fn same_ignoring_id(a:&Value,b:&Value)->bool{
     if let (Some(l),Some(r))=(x.as_object_mut(),y.as_object_mut()){l.remove("id");r.remove("id");x==y}else{false}
 }
 
+// The file phase is a maintenance operation under the Rust DB ownership lock.
+const GATE: &str = "native_return_in_progress:v1";
+
+pub(crate) fn pending(db: &Connection) -> Result<Option<String>> {
+    Ok(db.query_row("SELECT value FROM meta WHERE key=?", [GATE], |r|r.get(0)).optional()?)
+}
+
+fn owner_matches(db:&Connection,id:&str,stamp:&Value)->Result<()> {
+    let owner:String=db.query_row("SELECT value FROM meta WHERE key=?", [format!("project_writer:{id}")],|r|r.get(0))?;
+    let owner:Value=serde_json::from_str(&owner)?;
+    for k in ["hubId","globalProjectId","localProjectId","mappingId","root"]{
+        check(text(&owner,k)?==text(stamp,k)?,"MAPPING_DRIFT")?;
+    }
+    let root:String=db.query_row("SELECT root FROM projects WHERE id=? AND deleted_at IS NULL",[id],|r|r.get(0))?;
+    check(root==text(stamp,"root")? && text(stamp,"localProjectId")?==id,"MAPPING_DRIFT")
+}
+
+// First call must precede ALL live file changes. Resume accepts an identical pinned job;
+// it does not recalculate a baseline from files that may already have been replaced.
+#[allow(dead_code)]
+pub(crate) fn reserve(db:&mut Connection, stamp:&Value, local_bytes:&[u8],
+    authorize:impl FnOnce(&Connection)->Result<()>) -> Result<()> {
+    let id=text(stamp,"localProjectId")?;
+    for k in ["localHash","baseHash","nextHash","planHash"] {
+        let s=text(stamp,k)?;
+        check(s.len()==64 && s.bytes().all(|b|b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),"CHECKPOINT_PIN_REQUIRED")?;
+    }
+    let request=text(stamp,"requestId")?;
+    check(request.len()<=128 && text(stamp,"journalId")?.len()<=128,"INVALID_RETURN_JOB")?;
+    let base=positive(&stamp["baseRevision"])?;
+    check(positive(&stamp["revision"])? > base,"REVISION_CONFLICT")?;
+    check(local_bytes.len()<=96*1024*1024 && digest(local_bytes)==text(stamp,"localHash")?,"CHECKPOINT_PIN_REQUIRED")?;
+    let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    owner_matches(&tx,id,stamp)?;
+    let serialized=stamp.to_string();
+    if let Some(old)=pending(&tx)? {
+        check(old==serialized,"DIFFERENT_RETURN_IN_PROGRESS")?;
+    } else {
+        // Reject already-applied, stale or conflicting requests BEFORE any file operation.
+        let receipts:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='native_advance_receipts')",[],|r|r.get(0))?;
+        if receipts {
+            let old:Option<String>=tx.query_row("SELECT stamp FROM native_advance_receipts WHERE request=?",[request],|r|r.get(0)).optional()?;
+            if let Some(old)=old {
+                check(old==serialized,"REQUEST_CONFLICT")?;
+                return Err("RETURN_ALREADY_COMMITTED".into())
+            }
+            let head:Option<(i64,String)>=tx.query_row("SELECT revision,json_extract(stamp,'$.nextHash')
+                FROM native_advance_receipts WHERE hub=? AND global_id=? ORDER BY revision DESC LIMIT 1",
+                params![text(stamp,"hubId")?,text(stamp,"globalProjectId")?],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+            if let Some((rev,hash))=head {check(rev<base || (rev==base && hash==text(stamp,"baseHash")?),"REVISION_CONFLICT")?;}
+        }
+        let blocked:bool=tx.query_row("SELECT EXISTS(
+            SELECT 1 FROM file_commit_intents WHERE project_id=?1 AND state='prepared' UNION ALL
+            SELECT 1 FROM file_commit_plans WHERE project_id=?1 AND state='prepared' UNION ALL
+            SELECT 1 FROM meta WHERE key=('project_update:' || ?1) UNION ALL
+            SELECT 1 FROM captures WHERE project_id=?1 AND status!='finished')",[id],|r|r.get(0))?;
+        check(!blocked,"PROJECT_BUSY")?;
+        assert_base(&tx,id,&serde_json::from_slice(local_bytes)?)?;
+        tx.execute("INSERT INTO meta(key,value) VALUES(?,?)",params![GATE,serialized])?;
+    }
+    authorize(&tx)?;
+    tx.commit()?;Ok(())
+}
+
+#[allow(dead_code)]
+pub(crate) fn finish(db:&mut Connection, stamp:&Value, local_bytes:&[u8], incoming:&[u8],
+    authorize:impl FnOnce(&Connection)->Result<()>) -> Result<Value> {
+    let serialized=stamp.to_string();
+    check(pending(db)?.as_deref()==Some(serialized.as_str()),"RETURN_RESERVATION_REQUIRED")?;
+    apply(db,text(stamp,"localProjectId")?,stamp,local_bytes,incoming,|tx|{
+        check(tx.execute("DELETE FROM meta WHERE key=? AND value=?",params![GATE,serialized])?==1,
+            "RETURN_RESERVATION_REQUIRED")?;
+        authorize(tx)
+    })
+}
+
 // Both bytes were bundle-validated by the trusted host. Prefix identity and the local
 // snapshot are checked again in the same transaction that updates the original rows.
 #[allow(dead_code)]
@@ -87,13 +163,8 @@ pub(crate) fn apply(db:&mut Connection,id:&str,binding:&Value,local_bytes:&[u8],
     check(base["project"]["id"]==id && base["project"]["created_at"]==next["project"]["created_at"] &&
         base["project"]["created_by"]==next["project"]["created_by"],"HISTORY_CONFLICT")?;
     let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let owner:String=tx.query_row("SELECT value FROM meta WHERE key=?", [format!("project_writer:{id}")],|r|r.get(0))?;
-    let owner:Value=serde_json::from_str(&owner)?;
-    for k in ["hubId","globalProjectId","localProjectId","mappingId","root"] {
-        check(text(&owner,k)?==text(binding,k)?,"MAPPING_DRIFT")?;
-    }
-    let root:String=tx.query_row("SELECT root FROM projects WHERE id=? AND deleted_at IS NULL",[id],|r|r.get(0))?;
-    check(root==text(binding,"root")?,"MAPPING_DRIFT")?;
+    owner_matches(&tx,id,binding)?;
+    let root=text(binding,"root")?;
     let pending:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM file_commit_intents WHERE project_id=?1 AND state='prepared'
         UNION ALL SELECT 1 FROM file_commit_plans WHERE project_id=?1 AND state='prepared')",[id],|r|r.get(0))?;
     check(!pending,"PREPARED_WRITES")?;
@@ -271,6 +342,28 @@ mod tests {
         c.stamp["baseHash"]=json!("0".repeat(64));c.stamp["requestId"]=json!("return-3");
         assert_eq!(run(&mut c,|_|Ok(())).unwrap_err().to_string(),"REVISION_CONFLICT");
         assert_eq!(n(&c.store.db,"SELECT count(*) FROM native_advance_receipts"),1);
+    }
+    #[test]
+    fn pending_return_survives_restart_and_only_clears_with_the_metadata_commit(){
+        let mut c=case();
+        let local=serde_json::to_vec(&c.base).unwrap();let next=serde_json::to_vec(&c.next).unwrap();
+        c.stamp["localHash"]=json!(digest(&local));c.stamp["nextHash"]=json!(digest(&next));
+        c.stamp["journalId"]=json!("job-A");c.stamp["planHash"]=json!(digest(b"immutable file plan"));
+        reserve(&mut c.store.db,&c.stamp,&local,|_|Ok(())).unwrap();
+        let file=c._tmp.path().join("A.db");drop(c.store);
+        let mut reopened=Store::open(&file).unwrap();
+        assert_eq!(reopened.hub_bootstrap(None).unwrap_err().to_string(),"RETURN_RESUME_REQUIRED");
+        let mut wrong=c.stamp.clone();wrong["journalId"]=json!("other-job");
+        assert_eq!(reserve(&mut reopened.db,&wrong,&local,|_|Ok(())).unwrap_err().to_string(),"DIFFERENT_RETURN_IN_PROGRESS");
+        reserve(&mut reopened.db,&c.stamp,&local,|_|Ok(())).unwrap();
+        let err=finish(&mut reopened.db,&c.stamp,&local,&next,|_|Err("LEASE_EXPIRED".into())).unwrap_err();
+        assert_eq!(err.to_string(),"LEASE_EXPIRED");
+        assert!(pending(&reopened.db).unwrap().is_some());assert_base(&reopened.db,"pA",&c.base).unwrap();
+        finish(&mut reopened.db,&c.stamp,&local,&next,|_|Ok(())).unwrap();
+        assert!(pending(&reopened.db).unwrap().is_none());
+        assert_eq!(n(&reopened.db,"SELECT count(*) FROM native_advance_receipts"),1);
+        assert_eq!(reserve(&mut reopened.db,&c.stamp,&local,|_|Ok(())).unwrap_err().to_string(),"RETURN_ALREADY_COMMITTED");
+        assert!(pending(&reopened.db).unwrap().is_none());
     }
     #[test]
     fn rollback_includes_blobs_todos_history_and_receipt(){

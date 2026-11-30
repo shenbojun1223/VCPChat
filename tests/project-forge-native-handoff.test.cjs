@@ -69,6 +69,9 @@ async function exerciseHandoff(t,{direct=false}={}){
    const replay=await receiveFirst(opts);writers.push(replay);
    assert.equal(fs.readFileSync(p.join(rootB,'handoff.txt'),'utf8'),'from B\n');
    assert.equal(fs.readFileSync(p.join(own,'keep.txt'),'utf8'),'local only');
+   await replay.write('store.addTodos',{projectId:'pReceived',operationId:'B-return-todo',titles:['B review task']});
+   await replay.write('file.execute',{projectId:'pReceived',operationId:'B-return-file',kind:'create',
+       filePath:'z-return.txt',content:'B added this file\n',reason:'real return',maid:'Kerr'});
    let next;
    await replay.handoff(async()=>{
      const checkpoint=exportNativeCheckpoint(dbPath,'pReceived');
@@ -87,7 +90,7 @@ async function exerciseHandoff(t,{direct=false}={}){
      const plan=inspectNativeAdvance(scope);
      assert.equal(plan.projectId,local);
      assert.equal(plan.root.root,rootA);
-     assert.deepEqual(plan.files.filter(op=>op.before!==op.after).map(op=>op.path),['handoff.txt']);
+     assert.deepEqual(plan.files.filter(op=>op.before!==op.after).map(op=>op.path),['handoff.txt','z-return.txt']);
      assert.equal(plan.files[0].after,cr.createHash('sha256').update('from B\n').digest('hex'));
      const file=p.join(rootA,'handoff.txt');
      assert.equal(fs.readFileSync(file,'utf8'),'from A\n'); // preview, not a live update
@@ -96,6 +99,49 @@ async function exerciseHandoff(t,{direct=false}={}){
      assert.equal(fs.readFileSync(file,'utf8'),'private local edit\n');
      assert.throws(()=>inspectNativeAdvance({...scope,mappingId:'wrong'}),{code:'MAPPING_DRIFT'});
      assert.throws(()=>inspectNativeAdvance({...scope,authorize:()=>false}),{code:'ADVANCE_UNAUTHORIZED'});
+     const {advanceNative}=load('./nativeReturnUpdate');
+     const optsA={hub:A,lease:returning,dbPath:files('A.db'),configPath:files('A.json'),binaryPath,ttlMs,
+       projectId:local,mappingId:'A',requestId:'return-B2',baseRevision:1,baseHash:rev.bundleHash,
+       target:{workspaceAlias:'A',root:rootA},
+       resolver:new WorkspaceResolver({staticWorkspaces:[{id:'A',alias:'A',path:rootA,enabled:true}]})};
+     await assert.rejects(advanceNative(optsA),/handshake rejected/i);
+     assert.equal(fs.readFileSync(file,'utf8'),'private local edit\n');
+     fs.writeFileSync(file,'from A\n'); // fixture operator resolves the deliberate local conflict
+     const sql=fn=>{const d=new(load('better-sqlite3'))(optsA.dbPath,{readonly:true,fileMustExist:true});
+       try{return fn(d)}finally{d.close()}};
+     const before=sql(d=>d.prepare('SELECT id,batch_id FROM nodes WHERE project_id=? ORDER BY id').get(local));
+     const added=p.join(rootA,'z-return.txt');
+     fs.writeFileSync(added,'B added this file\n');
+     await assert.rejects(advanceNative(optsA),/handshake rejected/i);
+     assert.equal(fs.readFileSync(file,'utf8'),'from A\n');
+     assert.equal(fs.readFileSync(added,'utf8'),'B added this file\n');
+     fs.unlinkSync(added); // resolve only the untracked collision intentionally created in the fixture
+     await assert.rejects(advanceNative({...optsA,_afterInstalled:()=>{throw Error('fixture: interruption after rename')}}),
+       /Return phase not confirmed/i);
+     assert.equal(fs.readFileSync(file,'utf8'),'from B\n');
+     assert.equal(sql(d=>d.prepare('SELECT count(*) FROM nodes WHERE project_id=?').pluck().get(local)),1);
+     assert.equal(fs.existsSync(added),false);
+     assert.throws(()=>exportNativeCheckpoint(optsA.dbPath,local),{code:'RETURN_RESUME_REQUIRED'});
+     const denied=new ProjectServiceClient({dbPath:optsA.dbPath,binaryPath});
+     try {await assert.rejects(denied.start(),/RETURN_RESUME_REQUIRED/)}finally{await denied.close()}
+     const resumed=await advanceNative(optsA);writers.push(resumed);
+     const after=sql(d=>d.prepare('SELECT id,batch_id FROM nodes WHERE project_id=? ORDER BY id').all(local));
+     assert.equal(after.length,3);assert.deepEqual(after[0],before);
+     assert.equal(sql(d=>d.prepare('SELECT count(*) FROM projects').pluck().get()),1);
+     assert.equal(sql(d=>d.prepare('SELECT revision FROM native_advance_receipts WHERE project_id=?').pluck().get(local)),2);
+     assert.equal(sql(d=>d.prepare('SELECT hash FROM file_state WHERE project_id=? AND file_path=?').pluck().get(local,'handoff.txt')),plan.files[0].after);
+     assert.equal(fs.readFileSync(added,'utf8'),'B added this file\n');
+     assert.deepEqual(sql(d=>d.prepare('SELECT title FROM todos WHERE project_id=? ORDER BY seq').pluck().all(local)),
+       ['survived renewal','B review task']);
+     await resumed.close(); // export contract: shutdown the sole Rust writer before checkpointing
+     const C=load('./projectCheckpoint');
+     assert.equal(C.fingerprint(exportNativeCheckpoint(optsA.dbPath,local).bytes),C.fingerprint(fresh.bytes));
+     const continued=await advanceNative(optsA);writers.push(continued);
+     await continued.write('store.addTodos',{operationId:'A-return-work',projectId:local,titles:['after B']});
+     await continued.close();
+     const again=await advanceNative(optsA);writers.push(again);await again.close();
+     assert.deepEqual(sql(d=>d.prepare('SELECT title FROM todos WHERE project_id=? ORDER BY seq').pluck().all(local)),['survived renewal','B review task','after B']);
+     assert.equal(sql(d=>d.prepare('SELECT count(*) FROM native_advance_receipts').pluck().get()),1);
    } finally { await A.releaseLease(returning); }
    const read=new(load('better-sqlite3'))(dbPath,{readonly:true,fileMustExist:true});
    try{
@@ -103,8 +149,8 @@ async function exerciseHandoff(t,{direct=false}={}){
      assert.equal(read.prepare('SELECT title FROM todos WHERE project_id=?').pluck().get('pReceived'),'survived renewal');
      assert.equal(read.prepare('SELECT title FROM todos WHERE project_id=?').pluck().get('pOriginal'),'keep local');
      assert.equal(read.prepare('SELECT count(*) FROM native_first_receipts').pluck().get(),1);
-     assert.equal(read.prepare('SELECT count(*) FROM nodes WHERE project_id=?').pluck().get('pReceived'),2);
-     assert.equal(read.prepare('SELECT hash FROM file_state WHERE project_id=?').pluck().get('pReceived'),
+     assert.equal(read.prepare('SELECT count(*) FROM nodes WHERE project_id=?').pluck().get('pReceived'),3);
+     assert.equal(read.prepare('SELECT hash FROM file_state WHERE project_id=? AND file_path=?').pluck().get('pReceived','handoff.txt'),
          cr.createHash('sha256').update('from B\n').digest('hex'));
      assert.equal(read.pragma('foreign_key_check').length,0);
    }finally{read.close()}
@@ -126,5 +172,5 @@ test('native writer survives renewal; drained checkpoint reaches B before its fi
 
 // First-receive is not in the deployed v1 binary. Run this build-gated integration
 // with PF_CANDIDATE_TEST_BINARY pointing to the newly built storage-candidate executable.
-if(process.env.PF_CANDIDATE_TEST_BINARY) test('first receive into an existing native DB, edit and replay without a JS staging DB',
+if(process.env.PF_CANDIDATE_TEST_BINARY) test('native A -> B -> original A: pinned return, file conflict, interrupted install, complete checkpoint and replay',
     {timeout:25000},t=>exerciseHandoff(t,{direct:true}));

@@ -8,18 +8,63 @@ impl Store {
     // One handshake, before readiness. Start the conservative clock BEFORE the host renews.
     // An ordinary RPC cannot install or extend a permit. No bearer/leaseId goes to disk.
     pub fn hub_bootstrap(&mut self, roots: Option<&[std::path::PathBuf]>)->Result<()> {
-        if std::env::var_os("PF_STORAGE_PRIVATE_PIPE").is_none(){return Ok(())}
+        // This is before intent recovery, readiness and ordinary lease admission.
+        // A half-installed return must not be opened as a normal writable store.
+        let pending=crate::checkpoint_receive::advance::pending(&self.db)?.is_some();
+        if std::env::var_os("PF_STORAGE_PRIVATE_PIPE").is_none(){
+            if pending {return Err("RETURN_RESUME_REQUIRED".into())} return Ok(())
+        }
         let began=Instant::now(); let out=io::stdout();
-        crate::transport::write_frame(&mut out.lock(),&json!({"type":"leaseChallenge","firstReceiveVersion":1}))?;
+        crate::transport::write_frame(&mut out.lock(),&json!({"type":"leaseChallenge","firstReceiveVersion":1,"advanceVersion":1,"returnPending":pending}))?;
         {use std::io::Write;out.lock().flush()?;}
         let frame=crate::transport::read_frame(&mut io::stdin().lock(),8192)?.ok_or("host pipe closed")?;
         let v:Value=serde_json::from_str(&frame)?;
+        if pending && v.get("returnUpdate").is_none(){return Err("RETURN_RESUME_REQUIRED".into())}
         if v==json!({"grant":null}){return Ok(())}
         let st=|k:&str|->Result<String>{Ok(v[k].as_str().filter(|s|!s.is_empty()&&s.len()<=128).ok_or("invalid host grant")?.into())};
         let (id,hub,global,holder)=(st("local")?,st("hub")?,st("global")?,st("holder")?);
         let f=v["fence"].as_i64().filter(|n|*n>0).ok_or("invalid fence")?;
         let ttl=v["ttlMs"].as_u64().filter(|n|(300..=300000).contains(n)).ok_or("invalid ttl")?;
         let end=began+Duration::from_millis(ttl-150);
+        if let Some(update)=v.get("returnUpdate"){
+            use crate::checkpoint_receive::{advance,private_bundle};
+            let stamp=&update["stamp"];let root=std::path::Path::new(stamp["root"].as_str().ok_or("missing return root")?);
+            let resolved=crate::project_path::resolve_new_root(root,roots.ok_or("trusted return root required")?)?;
+            if !resolved.is_dir() || stamp["localProjectId"]!=id || stamp["globalProjectId"]!=global ||
+                stamp["hubId"]!=hub || stamp["revision"]!=v["revision"] || v.get("firstReceive").is_some(){
+                return Err("RETURN_SCOPE_MISMATCH".into())
+            }
+            let base=private_bundle(self.database_path(),update["baseNonce"].as_str().ok_or("missing base nonce")?)?;
+            let next=private_bundle(self.database_path(),update["nextNonce"].as_str().ok_or("missing incoming nonce")?)?;
+            let fence=|db:&Connection,until:Instant|->Result<()>{
+                let changed=db.execute("INSERT INTO compat_fence(project_id,high_water) VALUES(?1,?2)
+                    ON CONFLICT(project_id) DO UPDATE SET high_water=excluded.high_water
+                    WHERE compat_fence.high_water<=excluded.high_water",rusqlite::params![id,f])?;
+                if changed!=1 || Instant::now()>=until{return Err("RETURN_LEASE_EXPIRED".into())} Ok(())
+            };
+            if format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&next))!=stamp["nextHash"].as_str().ok_or("missing return digest")?{
+                return Err("RETURN_DIGEST_MISMATCH".into())
+            }
+            let already=match advance::reserve(&mut self.db,stamp,&base,|db|fence(db,end)){
+                Ok(())=>false, Err(e) if e.to_string()=="RETURN_ALREADY_COMMITTED"=>true, Err(e)=>return Err(e)
+            };
+            let began=Instant::now();
+            crate::transport::write_frame(&mut out.lock(),&json!({"type":"returnReserved","requestId":stamp["requestId"],
+                "planHash":stamp["planHash"],"alreadyCommitted":already}))?;
+            {use std::io::Write;out.lock().flush()?}
+            let frame=crate::transport::read_frame(&mut io::stdin().lock(),8192)?.ok_or("return owner closed")?;
+            let final_grant:Value=serde_json::from_str(&frame)?;
+            for k in ["local","global","hub","holder","fence","revision","ttlMs"] {
+                if final_grant[k]!=v[k]{return Err("RETURN_GRANT_CHANGED".into())}
+            }
+            if final_grant["requestId"]!=stamp["requestId"] || final_grant["planHash"]!=stamp["planHash"]{
+                return Err("RETURN_JOB_CHANGED".into())
+            }
+            let end=began+Duration::from_millis(ttl-150);
+            if already{let tx=self.db.transaction()?;fence(&tx,end)?;tx.commit()?;}
+            else{advance::finish(&mut self.db,stamp,&base,&next,|db|fence(db,end))?;}
+            self.hub_session=Some(Session{id,hub,global,holder,fence:f,end,challenge:None,sequence:0});return Ok(())
+        }
         if let Some(first)=v.get("firstReceive") {
             // Only the dedicated stdio startup challenge may create the FIRST binding.
             // Never accept a tool RPC, lower an existing fence, or expose an unbound project.

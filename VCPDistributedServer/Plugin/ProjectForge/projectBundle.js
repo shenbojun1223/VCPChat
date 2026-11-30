@@ -320,6 +320,7 @@ function exportNativeCheckpoint(dbPath, projectId, {limits: overrides} = {}) {
         return exportRows(db, projectId, overrides, () => {
             const ver = key => db.prepare('SELECT value FROM meta WHERE key=?').get(key)?.value;
             check(ver('schema_version')==='2' && ver('service_schema_version')==='5', 'SCHEMA_VERSION', 'Expected native store');
+            check(ver('native_return_in_progress:v1') == null, 'RETURN_RESUME_REQUIRED', 'Finish the interrupted return before publishing');
             const pending = db.prepare("SELECT 1 FROM file_commit_intents WHERE project_id=? AND state='prepared' UNION ALL SELECT 1 FROM file_commit_plans WHERE project_id=? AND state='prepared' LIMIT 1").get(projectId,projectId);
             check(!pending,'PREPARED_WRITES','Reconcile prepared writes before publishing');
             const project=db.prepare('SELECT * FROM projects WHERE id=? AND deleted_at IS NULL').get(projectId);
