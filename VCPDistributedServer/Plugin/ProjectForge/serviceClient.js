@@ -95,7 +95,7 @@ class ProjectServiceClient {
                 if (!settled) {
                     if (message.type === 'leaseChallenge' && this.onChallenge && !challenged) {
                         challenged = true;
-                        Promise.resolve().then(this.onChallenge).then(grant => {
+                        Promise.resolve().then(() => this.onChallenge(message, () => !this.closed && this.child === child)).then(grant => {
                             if (!this.closed && this.child === child) child.stdin.write(JSON.stringify(grant) + '\n');
                         }).catch(() => fail(new ServiceError('Lease handshake rejected', 'LEASE_HANDSHAKE')));
                         return;

@@ -7,15 +7,31 @@ const { performance } = require('node:perf_hooks');
 const FILE = new Set(['edit.execute','file.execute','store.addTodos','store.updateTodo','store.removeTodo']);
 class NativeLeaseWriter {
     #gate; #wire; #hub; #lease; #ttl; #local; #sealed = false; #renewing = null;
-    constructor({ hub, lease, localProjectId, ttlMs, dbPath, configPath, binaryPath }) {
+    constructor({ hub, lease, localProjectId, ttlMs, dbPath, configPath, binaryPath, firstReceive = null }) {
         if (!hub || !lease || lease.holder !== hub.deviceId || !localProjectId ||
             !Number.isSafeInteger(ttlMs) || ttlMs < 1000 || ttlMs > 300000) throw Error('INVALID_LEASE_BINDING');
         this.#hub = hub; this.#lease = lease; this.#ttl = ttlMs; this.#local = localProjectId;
         this.#gate = new WriterGate({safetyMs:200});
-        this.#wire = new ProjectServiceClient({dbPath, configPath, binaryPath, onChallenge: async () => {
-            const began = performance.now(), confirmed = await this.#confirmed();
-            if (this.#sealed) throw Error('WRITER_CLOSING');
-            this.#gate.grant(confirmed,began,this.#ttl); return this.#grant(confirmed);
+        this.#wire = new ProjectServiceClient({dbPath, configPath, binaryPath, onChallenge: async (challenge, alive) => {
+            const checkOpen = () => { if (this.#sealed || !alive()) throw Error('WRITER_CLOSING'); };
+            let began = performance.now(), confirmed = await this.#confirmed();
+            checkOpen();
+            let received;
+            if (firstReceive) {
+                if (challenge.firstReceiveVersion !== 1) throw Error('NATIVE_RECEIVER_UPGRADE_REQUIRED');
+                if (confirmed.revision !== lease.revision) throw Error('RECEIVE_REVISION_CHANGED');
+                const guard = () => {
+                    checkOpen();
+                    if (performance.now() >= began + this.#ttl - 200) throw Error('RECEIVE_LEASE_EXPIRED');
+                };
+                received = firstReceive.prepare(confirmed, guard);
+                began = performance.now(); confirmed = await this.#confirmed();
+                guard();
+                if (confirmed.revision !== lease.revision) throw Error('RECEIVE_REVISION_CHANGED');
+                firstReceive.verify(guard);
+            }
+            this.#gate.grant(confirmed,began,this.#ttl);
+            return { ...this.#grant(confirmed), ...(received ? {revision:confirmed.revision,firstReceive:received} : {}) };
         }});
     }
     #grant(l) { return {local:this.#local,hub:this.#hub.hubId,global:l.projectId,holder:l.holder,fence:l.fence,ttlMs:this.#ttl}; }

@@ -30,3 +30,8 @@ node VCPDistributedServer/Plugin/ProjectForge/nativeStoreCopy.js D:/scratch/old-
 - 验证独占与交接：`node --test tests/project-forge-native-entry.test.cjs tests/project-forge-native-handoff.test.cjs`。只在标有 `skipped 0` 时视为运行了原生程序。
 - 测试为单机双设备身份，非家机/公司机的实网验收，不证明跨机器文件替换的原子性。持有本地 DB 和工作区访问权的外部进程不受此协议控制。
 - 自行构建：`cargo build --release --locked --features storage-candidate --manifest-path rust_projectforge_indexer/Cargo.toml --bin projectforge_indexer`，将产物作为独立的 projectforge-storage.exe 使用；不要覆盖正在使用的 projectforge_indexer.exe。交付的 binary 不启用 compat-fixture。
+
+## 原生首次接收（源码候选，尚未启用日常自动接管）
+- `nativeFirstReceive.receiveFirst` 使用本地工作区策略、Hub 已发布修订和私有 Rust 启动握手；不向 GUI/MCP 暴露导入 RPC。已占用的库不会触发文件发布。工作树发布后再核验，Rust 在一个事务里写入工程、ID 映射后的历史、写权绑定和收据，并在提交前复查 fence/时限。断在发布与提交之间时保留作业，须用同一请求和上下文复核，不能覆盖已有目录。
+- **首收不是增量更新**：已接收的工程不能再当新工程导入。完全相同的已完成请求可以恢复写入器，但不会覆盖后续编辑。日志、绑定或 Hub 修订冲突须停下核对。
+- 测试使用新编译的 storage-candidate；设置 `PF_CANDIDATE_TEST_BINARY` 为该可执行文件的绝对路径，再跑 `node --test tests/project-forge-native-handoff.test.cjs`，应看到两条用例通过。未设置时仅运行旧交接基线。随库的生产二进制未因本源码改动替换。此处不证明已有工程追平修订、日常自动续租，或两台物理设备的交班。

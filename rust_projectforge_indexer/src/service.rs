@@ -20,7 +20,7 @@ pub fn run(path: &Path, config_path: Option<&Path>) -> Result<(), Box<dyn std::e
     // file the documented defaults apply, so the pool is always bounded.
     let budget = config.as_ref().map(|config| config.query_budget).unwrap_or_default();
     let mut store = Store::open_with_read_concurrency(path, budget.max_read_concurrency)?;
-    store.hub_bootstrap()?;
+    store.hub_bootstrap(config.as_ref().map(|c| c.allowed_roots.as_slice()))?;
     let reads = ReadPool::new(store.database_path().to_path_buf(), budget);
     // Finish durable edits before advertising readiness. A prepared intent or plan that
     // conflicts during recovery keeps its before snapshot, is marked conflict, releases

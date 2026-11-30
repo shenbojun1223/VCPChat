@@ -28,9 +28,8 @@ fn digest(v: &[u8]) -> String {format!("{:x}", Sha256::digest(v))}
 
 // binding is a trusted host record (NOT bundle input). Receipt identity is independent of
 // current mutable history: a replay never rolls back legitimate later work on the receiver.
-#[allow(dead_code)]
 pub(crate) fn commit_first_receive(db: &mut Connection, request: &str, binding: &Value,
-    expected_hash: &str, bytes: &[u8]) -> Result<Value> {
+    expected_hash: &str, bytes: &[u8], authorize_commit: impl FnOnce(&Connection) -> Result<()>) -> Result<Value> {
     if bytes.len() > 96*1024*1024 || digest(bytes) != expected_hash {return Err("invalid bundle digest or size".into())}
     let id = text(binding,"localProjectId")?;
     let root = text(binding,"root")?;
@@ -54,7 +53,10 @@ pub(crate) fn commit_first_receive(db: &mut Connection, request: &str, binding: 
     if let Some((old_stamp,old_hash,result,live))=old{
         if old_stamp!=stamp || old_hash!=expected_hash {return Err("REQUEST_CONFLICT".into())}
         if live.as_deref()!=Some(id) {return Err("IMPORT_PURGED".into())}
-        return Ok(serde_json::from_str(&result)?)
+        let saved:Value=serde_json::from_str(&result)?;
+        authorize_commit(&tx)?;
+        tx.commit()?;
+        return Ok(saved)
     }
     // No upsert: this path never replaces or updates an existing local project.
     let data:Value=serde_json::from_slice(bytes)?;
@@ -144,9 +146,22 @@ pub(crate) fn commit_first_receive(db: &mut Connection, request: &str, binding: 
         "idMap":{"todos":todos,"batches":batches,"nodes":nodes,"captures":caps}});
     tx.execute("INSERT INTO native_first_receipts(request_id,binding,digest,result,original_id,live_id,hub_id,global_id)
         VALUES(?1,?2,?3,?4,?5,?5,?6,?7)",params![request,stamp,expected_hash,result.to_string(),id,hub,global])?;
+    authorize_commit(&tx)?;
     tx.commit()?;Ok(result)
 }
 
+
+/// Read only a host-created, bounded side file in the selected database directory.
+pub(crate) fn private_bundle(db: &std::path::Path, nonce: &str) -> Result<Vec<u8>> {
+    if nonce.len()!=32 || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {return Err("invalid receive nonce".into())}
+    let file=db.parent().ok_or("missing database parent")?.join(format!(".pf-first-{nonce}.bundle"));
+    let meta=std::fs::symlink_metadata(&file)?;
+    if !meta.is_file() || meta.len()>96*1024*1024 {return Err("invalid receive side file".into())}
+    let mut out=Vec::new();
+    std::fs::File::open(file)?.take(96*1024*1024+1).read_to_end(&mut out)?;
+    if out.len()>96*1024*1024 {return Err("receive size limit".into())}
+    Ok(out)
+}
 
 #[cfg(test)]
 mod tests {
@@ -180,7 +195,7 @@ mod tests {
         (d,store,bind)
     }
     fn apply(store:&mut Store,bind:&Value,data:&Value)->Result<Value>{
-        let bytes=serde_json::to_vec(data)?; commit_first_receive(&mut store.db,"receive-1",bind,&digest(&bytes),&bytes)
+        let bytes=serde_json::to_vec(data)?; commit_first_receive(&mut store.db,"receive-1",bind,&digest(&bytes),&bytes, |_| Ok(()))
     }
     fn n(store:&Store,sql:&str)->i64{store.db.query_row(sql,[],|r|r.get(0)).unwrap()}
 
@@ -214,6 +229,22 @@ mod tests {
         assert_eq!(n(&store,"SELECT count(*) FROM meta WHERE key='project_writer:pB'"),0);
         assert!(apply(&mut store,&bind,&sample()).is_ok());
         assert_eq!(n(&store,"SELECT count(*) FROM native_first_receipts"),1);
+    }
+
+    #[test]
+    fn revoked_at_final_commit_rolls_back_all_imported_state(){
+        let(_d,mut store,bind)=setup();
+        let bytes=serde_json::to_vec(&sample()).unwrap();
+        let denied=commit_first_receive(&mut store.db,"receive-1",&bind,&digest(&bytes),&bytes,|db|{
+            assert_eq!(db.query_row("SELECT COUNT(*) FROM projects WHERE id='pB'",[],|r|r.get::<_,i64>(0))?,1);
+            Err("test: lease expired".into())
+        });
+        assert_eq!(denied.unwrap_err().to_string(),"test: lease expired");
+        assert_eq!(n(&store,"SELECT count(*) FROM projects"),1);
+        assert_eq!(n(&store,"SELECT count(*) FROM meta WHERE key='project_writer:pB'"),0);
+        assert_eq!(n(&store,"SELECT count(*) FROM nodes"),1);
+        assert_eq!(n(&store,"SELECT count(*) FROM blobs"),0);
+        assert!(apply(&mut store,&bind,&sample()).is_ok());
     }
 
     #[test]

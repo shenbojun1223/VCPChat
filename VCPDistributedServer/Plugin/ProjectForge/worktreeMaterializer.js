@@ -145,7 +145,7 @@ function verifyTree(root, expected, dev, ino) {
 }
 
 class WorktreeMaterializer {
-    constructor(journalPath, { busyTimeoutMs = 5000, _testHook = null } = {}) {
+    constructor(journalPath, { busyTimeoutMs = 5000, beforePublish = null, _testHook = null } = {}) {
         check(process.platform === 'win32', 'UNSUPPORTED_PLATFORM', 'No-replace publication is Windows-only');
         check(typeof journalPath === 'string' && path.isAbsolute(journalPath) &&
             !path.resolve(journalPath).startsWith('\\\\'), 'INVALID_ARGUMENT', 'Absolute local journal path required');
@@ -159,6 +159,8 @@ class WorktreeMaterializer {
             const stat = fs.lstatSync(this.journalPath);
             check(stat.isFile() && stat.nlink === 1, 'UNSAFE_PATH', 'Journal must be a single-link regular file');
         }
+        check(beforePublish === null || typeof beforePublish === 'function', 'INVALID_ARGUMENT', 'Invalid publication guard');
+        this.beforePublish = beforePublish;
         this._testHook = _testHook;
         const db = new Database(this.journalPath);
         try {
@@ -324,6 +326,7 @@ class WorktreeMaterializer {
                     this._emit('before-publish', row);
                     this._context(row);
                     // Windows no-replace directory rename; non-Windows platforms fail at construction.
+                    this.beforePublish?.(this._view(row));
                     fs.renameSync(row.stage, row.destination);
                     this._emit('renamed', row);
                 } else {

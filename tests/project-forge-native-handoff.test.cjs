@@ -4,7 +4,7 @@ const {createRequire}=require('node:module');
 const base=p.resolve(__dirname,'../VCPDistributedServer/Plugin/ProjectForge'),load=createRequire(p.join(base,'nativeLeaseWriter.js'));
 const {NativeLeaseWriter}=load('./nativeLeaseWriter'),{HubNetworkClient}=load('./hubNetworkClient'),{HubNetworkServer}=load('./hubNetworkServer'),{HubStore}=load('./hubStore'),{HubContentStore}=load('./hubContentStore'),{exportNativeCheckpoint}=load('./projectBundle'),{ProjectTakeover}=load('./projectTakeover'),{ProjectStore}=load('./store');
 const binaryPath=process.env.PF_CANDIDATE_TEST_BINARY || p.join(base,'bin',`${process.platform}-${process.arch}`,'projectforge-storage.exe'),ttlMs=3200,delay=ms=>new Promise(ok=>setTimeout(ok,ms));
-test('native writer survives renewal; drained checkpoint reaches B before its first edit',{skip:!fs.existsSync(binaryPath),timeout:22000},async t=>{
+async function exerciseHandoff(t,{direct=false}={}){
  const tmp=fs.mkdtempSync(p.join(os.tmpdir(),'pf-native-handoff-'));const files=n=>p.join(tmp,n);
  const content=new HubContentStore(files('content.db')),hub=new HubStore(files('hub.db'),{contentStore:content});const ids=['A','B'],secrets=ids.map(()=>cr.randomBytes(32).toString('base64url'));
  const server=new HubNetworkServer(hub,files('receipts.db'),{principals:ids.map((deviceId,i)=>({deviceId,token:secrets[i],originIds:['origin-A'],projectIds:[],permissions:['read','write',...(i===0?['register']:[])]}))});
@@ -34,6 +34,57 @@ test('native writer survives renewal; drained checkpoint reaches B before its fi
  await Promise.all([writing,released]);assert.equal(rev.revision,1);assert.equal(fs.existsSync(p.join(rootA,'late.txt')),false);
  const lb=await B.acquireLease({projectId:global,requestId:'ownerB',ttlMs});assert.ok(lb.fence>la.fence);assert.equal(lb.revision,1);
  const download=await B.downloadRevision(global,1);assert.equal(download.revision.bundleHash,rev.bundleHash);
+ if(direct){
+   const {receiveFirst}=load('./nativeFirstReceive'),{ProjectServiceClient}=load('./serviceClient'),{WorkspaceResolver}=load('./workspace');
+   const dbPath=files('B-existing.db'), ws=files('B-workspace'), rootB=p.join(ws,'received'), own=p.join(ws,'ordinary');
+   fs.mkdirSync(own,{recursive:true});
+   const cfg=files('B-native.json');
+   fs.writeFileSync(cfg,JSON.stringify({version:1,allowedRoots:[ws],nodeExecutable:process.execPath,
+       validationWorker:p.join(base,'validationWorker.cjs'),validationCwd:tmp,validationTimeoutMs:4000}));
+   const seed=new ProjectServiceClient({dbPath,configPath:cfg,binaryPath});
+   try {
+     await seed.request('store.createProject',{operationId:'original',projectId:'pOriginal',root:own,name:'B original'});
+     await seed.request('store.addTodos',{operationId:'original-todo',projectId:'pOriginal',titles:['keep local']});
+     await seed.request('file.execute',{operationId:'original-file',projectId:'pOriginal',kind:'create',
+         filePath:'keep.txt',content:'local only',reason:'fixture',maid:'Kerr'});
+   } finally {await seed.close()}
+   const opts={hub:B,lease:lb,localProjectId:'pReceived',mappingId:'B',requestId:'receiveA',ttlMs,
+       dbPath,journalPath:files('materialize.db'),configPath:cfg,binaryPath,
+       resolver:new WorkspaceResolver({staticWorkspaces:[{id:'B',alias:'B',path:ws,enabled:true}]}),
+       target:{workspaceAlias:'B',root:rootB}};
+   assert.equal(fs.existsSync(rootB),false);
+   const busy=new ProjectServiceClient({dbPath,configPath:cfg,binaryPath});
+   try {
+     await busy.start();
+     await assert.rejects(receiveFirst(opts),/already owned/i);
+     assert.equal(fs.existsSync(rootB),false);
+     assert.equal(fs.existsSync(opts.journalPath),false);
+   } finally {await busy.close()}
+   const first=await receiveFirst(opts);writers.push(first);
+   assert.equal(fs.readFileSync(p.join(rootB,'handoff.txt'),'utf8'),'from A\n');
+   await first.write('edit.execute',{projectId:'pReceived',operationId:'edit-received',filePath:'handoff.txt',
+       reason:'B continues',maid:'Kerr',steps:[{step:1,op:'target',target:'from A',replace:'from B'}]});
+   await first.close();
+   // Same request after real edits verifies its receipt and does not restore A's old bytes.
+   const replay=await receiveFirst(opts);writers.push(replay);
+   assert.equal(fs.readFileSync(p.join(rootB,'handoff.txt'),'utf8'),'from B\n');
+   assert.equal(fs.readFileSync(p.join(own,'keep.txt'),'utf8'),'local only');
+   await replay.close();await B.releaseLease(lb);
+   const read=new(load('better-sqlite3'))(dbPath,{readonly:true,fileMustExist:true});
+   try{
+     assert.deepEqual(read.prepare('SELECT id FROM projects ORDER BY id').pluck().all(),['pOriginal','pReceived']);
+     assert.equal(read.prepare('SELECT title FROM todos WHERE project_id=?').pluck().get('pReceived'),'survived renewal');
+     assert.equal(read.prepare('SELECT title FROM todos WHERE project_id=?').pluck().get('pOriginal'),'keep local');
+     assert.equal(read.prepare('SELECT count(*) FROM native_first_receipts').pluck().get(),1);
+     assert.equal(read.prepare('SELECT count(*) FROM nodes WHERE project_id=?').pluck().get('pReceived'),2);
+     assert.equal(read.prepare('SELECT hash FROM file_state WHERE project_id=?').pluck().get('pReceived'),
+         cr.createHash('sha256').update('from B\n').digest('hex'));
+     assert.equal(read.pragma('foreign_key_check').length,0);
+   }finally{read.close()}
+   assert.equal(fs.existsSync(files('receiver.db')),false);
+   assert.deepEqual(fs.readdirSync(tmp).filter(n=>n.startsWith('.pf-first-')),[]);
+   return;
+ }
  const receiver=new ProjectStore(files('receiver.db'));const take=new ProjectTakeover(receiver,files('publication.db'));const rootB=files('workB');let lidB;
  try{const imported=take.takeover({requestId:'importB',bundle:download.bytes,expectedHash:rev.bundleHash,target:{root:rootB,workspaceAlias:'B'}});lidB=imported.projectId;assert.equal(receiver.listTodos(lidB)[0].title,'survived renewal')}finally{take.close();receiver.close()}
  assert.equal(fs.readFileSync(p.join(rootB,'handoff.txt'),'utf8'),'from A\n');
@@ -41,4 +92,12 @@ test('native writer survives renewal; drained checkpoint reaches B before its fi
  assert.equal(migrated.rows.todos,1);assert.equal(migrated.rows.nodes,1);assert.equal(migrated.rows.project_import_receipts,1);
  const b=writer('B',rootB,lidB,lb,migrated.dbPath);await b.start();await b.write('edit.execute',{projectId:lidB,operationId:'writeB',filePath:'handoff.txt',reason:'resume',maid:'Kerr',steps:[{step:1,op:'target',target:'from A',replace:'from B'}]});assert.equal(fs.readFileSync(p.join(rootB,'handoff.txt'),'utf8'),'from B\n');await b.close();await B.releaseLease(lb);
  const final=new (load('better-sqlite3'))(migrated.dbPath,{readonly:true});try{assert.equal(final.prepare('SELECT count(*) n FROM nodes').get().n,2);assert.equal(final.prepare('SELECT title FROM todos').get().title,'survived renewal');assert.equal(final.prepare('SELECT hash FROM file_state').get().hash,cr.createHash('sha256').update('from B\n').digest('hex'));}finally{final.close()}
-});
+}
+
+test('native writer survives renewal; drained checkpoint reaches B before its first edit',
+    {skip:!fs.existsSync(binaryPath),timeout:22000},t=>exerciseHandoff(t));
+
+// First-receive is not in the deployed v1 binary. Run this build-gated integration
+// with PF_CANDIDATE_TEST_BINARY pointing to the newly built storage-candidate executable.
+if(process.env.PF_CANDIDATE_TEST_BINARY) test('first receive into an existing native DB, edit and replay without a JS staging DB',
+    {timeout:25000},t=>exerciseHandoff(t,{direct:true}));

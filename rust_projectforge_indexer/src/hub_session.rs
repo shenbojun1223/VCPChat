@@ -7,10 +7,10 @@ pub struct Session { id:String, hub:String, global:String, holder:String, fence:
 impl Store {
     // One handshake, before readiness. Start the conservative clock BEFORE the host renews.
     // An ordinary RPC cannot install or extend a permit. No bearer/leaseId goes to disk.
-    pub fn hub_bootstrap(&mut self)->Result<()> {
+    pub fn hub_bootstrap(&mut self, roots: Option<&[std::path::PathBuf]>)->Result<()> {
         if std::env::var_os("PF_STORAGE_PRIVATE_PIPE").is_none(){return Ok(())}
         let began=Instant::now(); let out=io::stdout();
-        crate::transport::write_frame(&mut out.lock(),&json!({"type":"leaseChallenge"}))?;
+        crate::transport::write_frame(&mut out.lock(),&json!({"type":"leaseChallenge","firstReceiveVersion":1}))?;
         {use std::io::Write;out.lock().flush()?;}
         let frame=crate::transport::read_frame(&mut io::stdin().lock(),8192)?.ok_or("host pipe closed")?;
         let v:Value=serde_json::from_str(&frame)?;
@@ -20,6 +20,33 @@ impl Store {
         let f=v["fence"].as_i64().filter(|n|*n>0).ok_or("invalid fence")?;
         let ttl=v["ttlMs"].as_u64().filter(|n|(300..=300000).contains(n)).ok_or("invalid ttl")?;
         let end=began+Duration::from_millis(ttl-150);
+        if let Some(first)=v.get("firstReceive") {
+            // Only the dedicated stdio startup challenge may create the FIRST binding.
+            // Never accept a tool RPC, lower an existing fence, or expose an unbound project.
+            let record=&first["binding"];
+            let root=std::path::Path::new(record["root"].as_str().ok_or("missing receive root")?);
+            let authorized=crate::project_path::resolve_new_root(root,roots.ok_or("receive requires trusted roots")?)?;
+            if !authorized.is_dir() || record["localProjectId"]!=id || record["hubId"]!=hub ||
+                record["globalProjectId"]!=global || record["revision"]!=v["revision"] || Instant::now()>=end {
+                return Err("unusable first receive grant".into());
+            }
+            let bytes=crate::checkpoint_receive::private_bundle(self.database_path(), first["nonce"].as_str().ok_or("missing receive nonce")?)?;
+            crate::checkpoint_receive::commit_first_receive(&mut self.db,first["requestId"].as_str().ok_or("missing receive request")?,
+                record,first["digest"].as_str().ok_or("missing receive digest")?,&bytes,|db|{
+                    let binding=Self::hub_binding(db,&id)?.ok_or("missing received binding")?;
+                    if binding["hubId"]!=hub || binding["globalProjectId"]!=global || binding["localProjectId"]!=id ||
+                        binding["root"]!=record["root"] || binding["mappingId"]!=record["mappingId"] {
+                        return Err("changed receive binding".into())
+                    }
+                    let advanced=db.execute("INSERT INTO compat_fence(project_id,high_water) VALUES(?1,?2)
+                        ON CONFLICT(project_id) DO UPDATE SET high_water=excluded.high_water
+                        WHERE compat_fence.high_water<=excluded.high_water",rusqlite::params![id,f])?;
+                    if advanced!=1 || Instant::now()>=end {return Err("first receive grant expired or stale".into())}
+                    Ok(())
+                })?;
+            self.hub_session=Some(Session{id,hub,global,holder,fence:f,end,challenge:None,sequence:0});
+            return Ok(())
+        }
         let tx=self.db.transaction()?;
         let binding=Self::hub_binding(&tx,&id)?.ok_or("unbound grant")?;
         if binding["hubId"]!=hub || binding["globalProjectId"]!=global || binding["localProjectId"]!=id || Instant::now()>=end {return Err("unusable grant".into())}
