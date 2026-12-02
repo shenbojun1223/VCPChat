@@ -55,7 +55,6 @@ const TOPIC_COMMANDS = new Set([
     'CreateTopic',
     'CreateFlowlockTopic',
     'AttachFlowlockToTopic',
-    'ReadUnlockedTopics',
     'CheckNewTopics',
     'CheckUnreadMessages',
     'ReplyToTopic',
@@ -1062,7 +1061,7 @@ class PluginAgentOperationService {
             };
         }
 
-        const requireTopicId = ['ReplyToTopic', 'ReadTopicContent', 'CheckTopicOwnership'].includes(command);
+        const requireTopicId = ['ReplyToTopic', 'CheckTopicOwnership'].includes(command);
         const { owner: agent, selectedTopic, topicId } = await this.resolveTopicTarget(args, { requireTopicId });
         const topics = Array.isArray(agent.topics) ? agent.topics : [];
         const scopeType = agent.type === 'group' ? 'group' : 'agent';
