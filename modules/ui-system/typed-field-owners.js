@@ -164,6 +164,13 @@ function ensureTypedSettingsService() {
         const incomingRevision = event.detail?.revision ?? event.detail?.settings?.__vcpSettingsRevision;
         if (incomingRevision !== undefined) typedSettingsRevision = incomingRevision;
         const form = document.getElementById('globalSettingsForm');
+        if (event.detail?.source === 'settings-conflict-resync') {
+            if (event.detail?.settings && typeof event.detail.settings === 'object') {
+                typedSettingsBase = Object.freeze({ ...event.detail.settings });
+                getSaveCoordinator(form)?.setDurableBase?.(typedSettingsBase, typedSettingsRevision);
+            }
+            return;
+        }
         const isReload = event.detail?.source === 'settings-reload';
         if (isReload) {
             typedSettingsConflict = null;
@@ -386,7 +393,11 @@ function ensureTypedSettingsService() {
             return snapshot;
         }).catch(() => null);
     };
-    void typedSettingsSyncHandler();
+    // 首次加载沿用上游 94f79f7a 的守卫：已经发生过保存、或已拿到 revision 时，
+    // 初始快照不得回灌更新的状态。面板重开时的 re-sync（settings-bridge.js:964
+    // → syncTypedSettingsFromMain）不受此限制——那条路径的并发安全由 handler 内部
+    // 的 hasPendingTypedSettingsWork 与 generationAtStart 比对负责。
+    if (typedSettingsSaveGeneration === 0 && typedSettingsRevision === null) void typedSettingsSyncHandler();
     if (window.VCPUIUX?.createUiServiceRegistryFromScope && bridgeScope && window.VCPUIUX?.settingsUiDefinition) {
         typedSettingsRegistry = window.VCPUIUX.createUiServiceRegistryFromScope(bridgeScope);
         const definition = window.VCPUIUX.settingsUiDefinition;
