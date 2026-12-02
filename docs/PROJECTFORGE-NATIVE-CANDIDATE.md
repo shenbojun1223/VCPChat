@@ -40,3 +40,11 @@ node VCPDistributedServer/Plugin/ProjectForge/nativeStoreCopy.js D:/scratch/old-
 - B 发布后，A 的受信宿主用 `nativeReturnUpdate.advanceNative` 校验 Hub 修订、写租约、工作区及原工程绑定。文件和元数据以已知基线做快进比较；拒绝 A 的未交班修改和未跟踪文件碰撞。保留 A 的工程 ID、已有历史 ID 和无关文件，不创建新工程。
 - Rust 持独占锁，在文件替换前登记持久更新标记；文件操作进度记在工程库旁独立的 `.return-journal.db`。故障后，保留数据库、工作树和日志，使用原请求及同一修订恢复。不可删标记、删日志或切回旧程序。元数据、回执和解除标记在一次事务内提交。此协议要求所有参与写入器均为支持回程门禁的版本，并在维护期间停止外部文件写入；SQLite 与文件系统并非一笔原子事务。
 - 使用匹配的候选 Rust 程序跑 `tests/project-forge-native-handoff.test.cjs` 的 A → B → A 回环用例。它核对回程的完整检查点语义、不同本地 ID、提交前中断及已完成请求重放。此证据不是 GUI 自动接管、生产部署或两台物理机器的验收。
+
+
+## Rust 日常自动交班（已登记工程，源码候选）
+`ProjectForgeService.initialize` 支持 `PROJECTFORGE_NATIVE_DB_PATH` 与 `AUTORESUME_CONFIG_PATH` 同时存在。沿用原映射库、原发布日志与同一个 Hub 工程；业务库不通过 JS 写入。此路径不新建来源工程、不替缺失记录重建映射。缺少原登记的客户端须先完成单独的登记/迁移，不能只复制对端的数据库或配置。
+- 通过 `autoResumeStatus` 区分 `waiting`、`writer`、`released` 和 `blocked`；等待端不会另开本地写入器。配置的单工程持权时允许工程编辑和待办等操作；这不是多工程租约，也不启用 Bash、EvalSymbol、Capture 或任意外部 Worker。
+- 在原生宿主队列内调度接管、续租和检查点。周期检查点排空日常请求后从只读事务采集；显式 `handoffAutoResume()` 或持权端正常 `shutdown()` 发布末次检查点，成功后释放租约。秘钥只由原有宿主配置解析器读取。
+- 指定本次源码构建的候选程序为 `PF_CANDIDATE_TEST_BINARY`，运行 `node --test --test-name-pattern "native daily entry:" tests/project-forge-roundtrip.test.js`。用例使用两个独立 Node 进程、真实回环 Hub、临时迁移库和真实插件入口。历史章节里的“尚未接入日常入口”描述的是当时的提交，不是本节候选的状态。
+- 源码通过不等于 Windows 客户端已部署。无需为了测试修改生产 `config.env`；本次没有替换随包的存储程序，也没有做家机/公司机实网切换。

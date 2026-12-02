@@ -21,12 +21,15 @@ function view(r) {
 }
 // No synchronous network facade: only the base's LOCAL mapping primitives are reused.
 class ProjectNetworkSync extends ProjectSync {
-    constructor(store, journalPath, mappingPath, { client, deviceId = client?.deviceId, onLocal = null, _testHook = null, authorizeTarget = null } = {}) {
+    constructor(store, journalPath, mappingPath, { client, deviceId = client?.deviceId, onLocal = null, _testHook = null, authorizeTarget = null, native = false } = {}) {
         check(client && client.deviceId === deviceId && typeof client.hubId === 'string', 'INVALID_ARGUMENT');
         super(store, journalPath, mappingPath, {
             hub: { getHubId: () => client.hubId, downloadRevision() { throw new SyncError('ASYNC_REQUIRED', 'Async transport required'); } },
-            deviceId, _testHook, _network: true,
+            deviceId, _testHook, _network: true, _native: native,
         });
+        this.exportCheckpoint = native
+            ? id => require('./projectBundle').exportNativeCheckpoint(store.dbPath,id)
+            : id => exportProjectBundle(store,id);
         this.client = client; this.onLocal = onLocal; this.authorizeTarget = authorizeTarget;
     }
     _authorize(target) {
@@ -92,7 +95,7 @@ class ProjectNetworkSync extends ProjectSync {
         let attempt = this._attempt(requestId);
         if (!attempt) {
             // Export is synchronous; normal host mutations are drained by the lifecycle coordinator.
-            const bundle = exportProjectBundle(this.store, row.local_project_id);
+            const bundle = this.exportCheckpoint(row.local_project_id);
             attempt = this._db().transaction(() => {
                 const prior = this._attempt(requestId); if (prior) return prior;
                 check(this._row(globalProjectId).revision === expectedRevision, 'LOCAL_REVISION_CONFLICT');

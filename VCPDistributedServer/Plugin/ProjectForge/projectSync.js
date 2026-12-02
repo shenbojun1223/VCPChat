@@ -62,7 +62,7 @@ function view(row) {
 }
 
 class ProjectSync {
-    constructor(store, journalPath, mappingPath, { hub, deviceId, _testHook = null, _network = false } = {}) {
+    constructor(store, journalPath, mappingPath, { hub, deviceId, _testHook = null, _network = false, _native = false } = {}) {
         this.networkMode = _network === true;
         identifier(deviceId);
         check(hub && typeof hub.getHubId === 'function' && typeof hub.downloadRevision === 'function',
@@ -72,6 +72,30 @@ class ProjectSync {
         // Check capabilities and paths before constructing receiving-store extensions.
         this.hubId = hub.getHubId(); this.hub = hub; this.store = store; this.deviceId = deviceId;
         this._testHook = _testHook; this.db = null;
+        if (_native) {
+            // Resume an enrolled, migrated store. Do not initialize business schemas or rewrite its pin.
+            const pin = JSON.parse(store.db.prepare('SELECT value FROM meta WHERE key=?')
+                .pluck().get('project_sync_binding:' + digest(this.hubId)) || 'null');
+            check(store.db.readonly && pin && pin.hub_id === this.hubId && pin.device_id === deviceId &&
+                keyOf(path.resolve(mappingPath))===keyOf(pin.mappingPath) &&
+                keyOf(path.resolve(journalPath))===keyOf(pin.journal_path),'MAPPING_BINDING','Expected existing native enrollment');
+            const Database = require('better-sqlite3');
+            const journal = new Database(journalPath,{readonly:true,fileMustExist:true});
+            try {check(journal.prepare("SELECT value FROM materialize_meta WHERE key='journal_id'").pluck().get()===pin.journal_id,
+                'MAPPING_BINDING','Publication journal identity changed');} finally {journal.close();}
+            const db = new Database(mappingPath,{fileMustExist:true});
+            try {
+                const meta=Object.fromEntries(db.prepare('SELECT key,value FROM sync_meta').all().map(row=>[row.key,row.value]));
+                check(meta.schema_version==='2' && meta.mapping_id===pin.mappingId &&
+                    meta.receiver_id===pin.receiver_id && meta.journal_id===pin.journal_id &&
+                    meta.hub_id===pin.hub_id && meta.device_id===deviceId,'MAPPING_BINDING','Mapping DB identity changed');
+                this.db=db; this.mappingId=meta.mapping_id; this.mappingPath=path.resolve(mappingPath);
+                this.bindingKey='project_sync_binding:'+digest(this.hubId);
+                this.bindingValue=store.db.prepare('SELECT value FROM meta WHERE key=?').pluck().get(this.bindingKey);
+                this.takeover={storeId:meta.receiver_id,close(){}};
+                return;
+            } catch(e){db.close();throw e;}
+        }
         this.takeover = new ProjectTakeover(store, journalPath, {
             _testHook: (event, value) => this._emit('takeover:' + event, value),
         });

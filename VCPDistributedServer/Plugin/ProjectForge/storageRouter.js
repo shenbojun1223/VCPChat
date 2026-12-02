@@ -24,7 +24,9 @@ module.exports = function routeStorage(legacy) {
         try {
             if (!useNative) return initialize ? legacy.initialize(options, deps) : legacy.ensureRuntime(options);
             if (!key) throw Error('NATIVE_DB_PATH_REQUIRED');
-            if (config.AUTORESUME_CONFIG_PATH) throw Error('NATIVE_NETWORK_HOST_NOT_ATTACHED');
+            const autoPath=config.AUTORESUME_CONFIG_PATH||'';
+            if (Object.hasOwn(slot,'autoPath') && slot.autoPath!==autoPath) throw Error('FORGE_STORAGE_CHANGE_REQUIRES_CLEANUP');
+            slot.autoPath=autoPath;
             const catalogPath = config.CATALOG_CONFIG_PATH || '';
             if (Object.hasOwn(slot, 'catalogPath') && slot.catalogPath !== catalogPath) throw Error('FORGE_STORAGE_CHANGE_REQUIRES_CLEANUP');
             slot.catalogPath = catalogPath;
@@ -34,11 +36,15 @@ module.exports = function routeStorage(legacy) {
                 workspaceService: options.services?.workspaceService || options.workspaceService || deps.workspaceService,
                 logger: options.logger || deps.vcpLogFunctions,
             });
+            if (state.autoReady && !slot.autoReady) {
+                slot.autoReady=state.autoReady;
+                state.autoReady.catch(err=>{slot.error=err;});
+            }
             if (state.catalogReady && !slot.catalogReady) {
                 slot.catalogReady = state.catalogReady;
                 slot.catalogReady.catch(err => { slot.error = err; });
             }
-            return initialize && state.catalogReady ? state.catalogReady : state;
+            return initialize ? state.autoReady || state.catalogReady || state : state;
         } catch (err) {
             if (useNative) slot.error = err;
             throw err;
@@ -89,10 +95,8 @@ module.exports = function routeStorage(legacy) {
             if (selected?.error && selected.catalogReady && name === 'catalogStatus') return native.catalogStatus();
             const host = current();
             if (host === legacy) return legacy[name](...args);
-            const disabled = { phase: 'disabled', writable: false };
             if (name === 'whenConfiguredReady') return host.whenConfiguredReady();
-            if (name === 'whenAutoResumeReady') return Promise.resolve(disabled);
-            if (name === 'autoResumeStatus') return disabled;
+            if (name === 'whenAutoResumeReady' || name === 'autoResumeStatus' || name === 'handoffAutoResume') return host[name](...args);
             if (name === 'catalogStatus') return host.catalogStatus();
             return unavailable(name);
         };

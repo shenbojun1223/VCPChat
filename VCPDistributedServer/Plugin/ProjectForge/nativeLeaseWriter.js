@@ -7,7 +7,7 @@ const { performance } = require('node:perf_hooks');
 const FILE = new Set(['edit.execute','file.execute','store.addTodos','store.updateTodo','store.removeTodo']);
 class NativeLeaseWriter {
     #gate; #wire; #hub; #lease; #ttl; #local; #sealed = false; #renewing = null;
-    constructor({ hub, lease, localProjectId, ttlMs, dbPath, configPath, binaryPath, firstReceive = null, returnUpdate = null }) {
+    constructor({ hub, lease, localProjectId, ttlMs, dbPath, configPath, binaryPath, firstReceive = null, returnUpdate = null, daily = false }) {
         if (!hub || !lease || lease.holder !== hub.deviceId || !localProjectId ||
             !Number.isSafeInteger(ttlMs) || ttlMs < 1000 || ttlMs > 300000) throw Error('INVALID_LEASE_BINDING');
         if (firstReceive && returnUpdate) throw Error('CONFLICTING_RECEIVE_MODES');
@@ -15,6 +15,7 @@ class NativeLeaseWriter {
         this.#hub = hub; this.#lease = lease; this.#ttl = ttlMs; this.#local = localProjectId;
         this.#gate = new WriterGate({safetyMs:200});
         this.#wire = new ProjectServiceClient({dbPath, configPath, binaryPath, onChallenge: async (challenge, alive) => {
+            if(daily && challenge.advanceVersion!==1) throw Error('NATIVE_DAILY_BINARY_REQUIRED');
             const checkOpen = () => { if (this.#sealed || !alive()) throw Error('WRITER_CLOSING'); };
             let began = performance.now(), confirmed = await this.#confirmed();
             checkOpen();
@@ -72,6 +73,25 @@ class NativeLeaseWriter {
         if(this.#sealed || !FILE.has(method) || params?.projectId!==this.#local) return Promise.reject(Error('WRITE_SCOPE'));
         return this.#gate.run(()=>this.#wire.request(method,params));
     }
+    // Borrowed by the trusted daily facade. Expose no lease-management or raw host RPC.
+    dailyClient() {
+        const writer=this, wire=this.#wire;
+        const reads=new Set(['store.info','operation.status','store.getProject','store.listProjects','store.listProjectSummaries',
+            'store.listTodos','store.getTodoBySeq','store.getFileState','store.getBlob','store.diffBlobs','store.getBatch',
+            'store.getNode','store.getBatchNodes','store.nodesAfter','store.fileHashAt','store.lastBatch','store.exportSnapshot',
+            'store.timeline','store.searchNodes','store.projectStats','store.contributors','store.changedFiles','service.budget']);
+        return {
+            get ready(){return wire.ready && !writer.#sealed}, get closed(){return wire.closed || writer.#sealed},
+            request:(method,params={})=>{
+                if(writer.#sealed)return Promise.reject(Error('WRITER_CLOSING'));
+                if(reads.has(method))return writer.#gate.run(()=>wire.request(method,params));
+                if(['store.updateProject','edit.resolve'].includes(method) && params.projectId===writer.#local)
+                    return writer.#gate.run(()=>wire.request(method,params));
+                return writer.write(method,params);
+            }
+        };
+    }
+    status(){return this.#gate.status();}
     // Called by the host's existing renewal schedule; never start a competing timer.
     renew(){
         if(this.#sealed) return Promise.reject(Error('WRITER_CLOSING'));
@@ -84,6 +104,14 @@ class NativeLeaseWriter {
             this.#gate.assert();this.#gate.grant(confirmed,began,this.#ttl);this.#lease=confirmed;
         }).catch(e=>{this.#gate.lose();throw e}).finally(()=>{this.#renewing=null});
         return this.#renewing;
+    }
+    // Under the exclusive Rust lock, drain the same gate used by every daily request.
+    // The read-only WAL snapshot and file checks see no concurrent Forge write.
+    async checkpoint(publish) {
+        if(this.#sealed) throw Error('WRITER_CLOSING');
+        await this.#gate.drain();
+        try {const result=await publish();this.#gate.reopen();return result;}
+        catch(e){this.#gate.lose();throw e;}
     }
     async handoff(checkpoint) {
         if(this.#sealed || typeof checkpoint!=='function') throw Error('INVALID_HANDOFF');

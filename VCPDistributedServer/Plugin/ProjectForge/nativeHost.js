@@ -48,7 +48,7 @@ async function dispose(state) {
     // 整份测试文件会被文件级超时 SIGKILL。
     let closeError = null;
     try {
-        try { await state.catalog?.stop(); } finally {
+        try { try { await state.catalog?.stop(); } finally { await state.auto?.stop(); } } finally {
             try { state.catalogReader?.close(); } finally { await closeService(state); }
         }
     } catch (error) {
@@ -111,12 +111,44 @@ function initialize(options = {}) {
     // The read-only schema probe is closed. The writer starts on the first awaited call,
     // after all requests and shutdown of the previous instance have settled.
     if (!Number.isSafeInteger(state.queryConcurrency) || state.queryConcurrency < 1) throw new Error('QUERY_MAX_CONCURRENCY must be a positive integer');
+    const autoConfig = require('./autoResumeConfig').loadAutoResumeConfig(config.AUTORESUME_CONFIG_PATH);
     const catalogConfig = catalog.load(config.CATALOG_CONFIG_PATH);
+    state.autoConfigured = !!autoConfig;
     state.catalog = catalogConfig && !catalogConfig.publish ? catalog.open(catalogConfig, state, events) : null;
     stopActive(previous);
     state.previousClosed = enqueue(() => dispose(previous));
     runtime = state;
-    if (catalogConfig?.publish) {
+    if (autoConfig) {
+        state.autoReady = enqueue(async () => {
+            if (runtime !== state) return {phase:'stopped',writable:false};
+            await state.previousClosed;
+            const roots=state.resolver.allowedRoots().map(root=>path.resolve(root));
+            if (!roots.length) throw Error('AUTO_WORKSPACE_REQUIRED');
+            await writeServiceConfig(state,[...new Set(roots)].sort());
+            const {NativeDailyAuto}=require('./nativeDailyAuto');
+            state.auto=new NativeDailyAuto(state,autoConfig,{enqueue,
+                attach:async writer=>{
+                    state.client=writer.dailyClient();
+                    state.store=new RustProjectStore({dbPath:state.dbPath,client:state.client});
+                    const info=await state.store.info();
+                    if(info.serviceSchemaVersion!==5)throw Error('NATIVE_SCHEMA_MISMATCH');
+                    state.rootsKey=currentRootsKey(state);
+                    installFacade(state);
+                    if(catalogConfig?.publish && !state.catalog){
+                        state.catalog=catalog.open(catalogConfig,state,events);
+                        await state.catalog.start();
+                    }
+                },
+                detach:async()=>{
+                    if(state.inFlightReads.size)await Promise.allSettled([...state.inFlightReads]);
+                    if(state.store)await state.store.close();
+                    state.store=null;state.client=null;state.facade=null;
+                },
+            });
+            return state.auto.start();
+        });
+        state.autoReady.catch(()=>{state.autoStartFailed=true;});
+    } else if (catalogConfig?.publish) {
         state.catalogReady = enqueue(async () => {
             if (runtime !== state) return;
             await ready(state);
@@ -138,10 +170,39 @@ async function ready(state) {
     await state.previousClosed;
     const roots = [...new Set(state.resolver.allowedRoots().map(root => path.resolve(root)))].sort();
     const rootsKey = JSON.stringify(roots);
+    if (state.autoConfigured) {
+        if (!state.auto?.status().writable || !state.facade) throw Error('WRITE_LEASE_REQUIRED');
+        if (state.rootsKey!==rootsKey) throw Error('AUTO_WORKSPACE_CHANGED');
+        return state.facade;
+    }
     if (state.facade && state.rootsKey === rootsKey) return state.facade;
     // Root changes are applied between host calls, never during an admitted edit.
     // Stop the sole owner before starting its replacement against the same DB.
     await closeService(state);
+    await writeServiceConfig(state,roots);
+    state.store = new RustProjectStore({
+        dbPath: state.dbPath,
+        configPath: state.configPath,
+        binaryPath: state.binaryPath,
+    });
+    state.client = state.store.client;
+    await state.store.start();
+    const info = await state.store.info();
+    if (info.serviceSchemaVersion !== 5) throw new Error('ProjectForge requires the schema 5 native service binary; rebuild before enabling it.');
+    installFacade(state);
+    state.rootsKey = rootsKey;
+    return state.facade;
+}
+
+function installFacade(state) {
+    state.facade = createNativeService(state);
+    state.facade.runtime.events.on('changed', payload => {
+        if (state.auto) state.auto.dirty=true;
+        events.emit('changed',payload);
+    });
+}
+
+async function writeServiceConfig(state,roots) {
     if (roots.length) {
         await fs.mkdir(path.dirname(state.dbPath), { recursive: true });
         state.configPath = path.join(path.dirname(state.dbPath), `.service-${crypto.randomUUID()}.json`);
@@ -154,20 +215,6 @@ async function ready(state) {
             validationTimeoutMs: 20000,
         }), { flag: 'wx' });
     }
-    state.store = new RustProjectStore({
-        dbPath: state.dbPath,
-        configPath: state.configPath,
-        binaryPath: state.binaryPath,
-    });
-    state.client = state.store.client;
-    await state.store.start();
-    const info = await state.store.info();
-    if (info.serviceSchemaVersion !== 5) throw new Error('ProjectForge requires the schema 5 native service binary; rebuild before enabling it.');
-    state.facade = createNativeService(state);
-    state.facade.runtime.events.on('changed', payload => events.emit('changed', payload));
-    if (!state.facade) throw Error('NATIVE_SERVICE_UNAVAILABLE');
-    state.rootsKey = rootsKey;
-    return state.facade;
 }
 
 function projectLane(state, id, work) {
@@ -275,6 +322,12 @@ function astIgnoreDirs() {
 
 module.exports = {
     initialize, ensureRuntime, processToolCall, cleanup, gui, events, catalogStatus,
-    whenConfiguredReady: () => runtime?.catalogReady || Promise.resolve(catalogStatus()),
+    whenAutoResumeReady: () => runtime?.autoReady || Promise.resolve({phase:'disabled',writable:false}),
+    autoResumeStatus: () => runtime?.auto?.status() || {phase:runtime?.autoStartFailed?'blocked':'disabled',writable:false},
+    handoffAutoResume: () => {
+        const state=runtime;
+        return enqueue(()=>{if(!state?.auto||runtime!==state)throw Error('AUTO_DISABLED');return state.auto.handoff()});
+    },
+    whenConfiguredReady: () => runtime?.autoReady || runtime?.catalogReady || Promise.resolve(catalogStatus()),
     _test: { resetForTests: cleanup, getRuntime: () => runtime, astIgnoreDirs },
 };

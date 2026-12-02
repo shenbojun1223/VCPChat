@@ -434,3 +434,80 @@ for (const collision of ['directory-at-file', 'file-at-parent']) {
         assert.equal(f.A.getProject(f.p.id).id, f.p.id);
     });
 }
+
+// Use two actual Node hosts: require-cache tricks cannot establish per-process ownership.
+if(process.env.PF_CANDIDATE_TEST_BINARY) test('native daily entry: waiting host takes over, normal GUI/tools and exit return to original A',
+    {timeout:35000},async t=>{
+    const f=await networkFixture(t);
+    // Only fixture enrollment uses the old store, just as production enrollment predates migration.
+    const oldA=f.auto('A');assert.equal((await oldA.start()).writable,true);
+    await oldA.handoff();const global=oldA.globalId;await oldA.stop();
+    const oldB=f.auto('B',{globalProjectId:global,target:f.target});await oldB.stop();
+    await f.forge.A.cleanup();await f.forge.B.cleanup();
+    const binaryPath=process.env.PF_CANDIDATE_TEST_BINARY, opts={};
+    for(const side of ['A','B']){
+        const {dbPath}=await require(path.join(plugin,'nativeStoreCopy')).copyToNative({binaryPath,
+            source:path.join(f.root,side+'.db'),newDirectory:path.join(f.root,'native-'+side)});
+        const tokenFile=path.join(f.root,'unit-'+side+'.key');fs.writeFileSync(tokenFile,f.secrets[side]);
+        const configPath=path.join(f.root,side+'-auto.json');
+        const c=f.options(side);
+        fs.writeFileSync(configPath,JSON.stringify({version:1,endpoint:f.endpoint.baseUrl,hubId:f.hub.getHubId(),
+            deviceId:side,tokenFile,journalPath:c.journalPath,mappingPath:c.mappingPath,ttlMs:3200,pollMs:80,
+            checkpointMs:400, ...(side==='A'?{localProjectId:f.p.id}:{globalProjectId:global,target:f.target})}));
+        opts[side]={config:{PROJECTFORGE_NATIVE_DB_PATH:dbPath,AUTORESUME_CONFIG_PATH:configPath,
+            WORKSPACES:side+'|'+path.join(f.root,side),ACTIVE_WORKSPACE:side,AST_INDEX_ENABLED:false},serviceBinaryPath:binaryPath};
+    }
+    function worker(){
+        const child=require('node:child_process').spawn(process.execPath,['-e',`
+const forge=require('./ProjectForgeService');
+process.on('message',async({id,op,arg})=>{try{
+ let result;
+ if(op==='init'){await forge.initialize(arg);result=forge.autoResumeStatus();}
+ if(op==='status')result=forge.autoResumeStatus();
+ if(op==='tool')result=(await forge.processToolCall(arg)).details;
+ if(op==='gui')result=await forge.gui.getProject(arg);
+ if(op==='give')result=await forge.handoffAutoResume();
+ if(op==='close'){await forge.shutdown();result=true;}
+ process.send({id,result});
+}catch(e){process.send({id,error:(e.code||e.message)+' '+String(e.stack||'').split('\\n').slice(1,5).map(x=>x.trim()).join(' / ')})}});`],{cwd:plugin,stdio:['ignore','ignore','pipe','ipc'],windowsHide:true});
+        let seq=0,stderr='';const open=new Map();
+        child.stderr.on('data',d=>{stderr=(stderr+d.toString()).slice(-1200)});
+        child.on('message',m=>{const item=open.get(m.id);if(!item)return;open.delete(m.id);m.error?item.reject(Error(item.op+": "+m.error)):item.resolve(m.result)});
+        child.once('exit',()=>{for(const item of open.values())item.reject(Error('worker exited '+stderr));open.clear()});
+        const call=(op,arg)=>new Promise((resolve,reject)=>{const id=++seq;open.set(id,{resolve,reject,op});child.send({id,op,arg})});
+        return {call,child};
+    }
+    const A=worker(),B=worker();
+    const wait=async(w,fn)=>{const end=Date.now()+6500;let s;do{s=await w.call('status');
+        if(fn(s))return s;if(s.phase==='blocked')throw Error(JSON.stringify(s));await new Promise(r=>setTimeout(r,50));
+    }while(Date.now()<end);throw Error('status timeout: '+JSON.stringify(s))};
+    try {
+        const a=await A.call('init',opts.A);assert.equal(a.phase,'writer',JSON.stringify(a));
+        const waiting=await B.call('init',opts.B);assert.equal(waiting.phase,'waiting',JSON.stringify(waiting));
+        await assert.rejects(B.call('tool',{command:'UpdateTodos',projectId:f.p.id,add:'not allowed'}),/WRITE_LEASE_REQUIRED/);
+        await A.call('tool',{command:'UpdateTodos',projectId:f.p.id,add:'daily path',maid:'Kerr'});
+        const periodic=await wait(A,s=>s.writable&&s.revision>a.revision);
+        // Remain active across the initial TTL using the daily timer, no manual renew.
+        await new Promise(r=>setTimeout(r,3350));
+        assert.equal((await A.call('status')).writable,true);
+        const outward=await A.call('give');assert.equal(outward.released,true);assert.ok(outward.revision>=periodic.revision);
+        await assert.rejects(A.call('tool',{command:'UpdateTodos',projectId:f.p.id,add:'late'}),/WRITE_LEASE_REQUIRED/);
+        const b=await wait(B,s=>s.writable);
+        assert.equal((await B.call('gui',b.localProjectId)).todos.at(-1).title,'daily path');
+        await B.call('tool',{command:'EditCode',projectId:b.localProjectId,path:'a.txt',target:'中文',replace:'daily return',reason:'test'});
+        await B.call('tool',{command:'UpdateTodos',projectId:b.localProjectId,done:'2'});
+        await A.call('close');
+        assert.equal((await A.call('init',opts.A)).phase,'waiting');
+        await B.call('close'); // app shutdown must publish, then release
+        const back=await wait(A,s=>s.writable);
+        assert.equal(back.localProjectId,f.p.id);
+        assert.equal((await A.call('gui',f.p.id)).todos.find(x=>x.seq===2).status,'done');
+        assert.deepEqual(fs.readFileSync(path.join(f.p.root,'a.txt')),Buffer.from('\uFEFFdaily return\r\n'));
+        await A.call('close');
+    }finally{
+        for(const w of [A,B]){
+            try{await w.call('close')}catch{}
+            const gone=new Promise(done=>w.child.once('exit',done));w.child.disconnect();await gone;
+        }
+    }
+});
