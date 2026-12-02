@@ -44,11 +44,16 @@ function fixture(t) {
 function faultAfterWrite(root, operation, read = 'status') {
     const original = cp.execFile, saved = require.cache[servicePath];
     const trace = { completed: false, injected: false };
-    let realRoot;
-    try { realRoot = fs.realpathSync(root); } catch { realRoot = path.resolve(root); }
+    // Windows 上 os.tmpdir() 可能返回 8.3 短名（…\JOSHUA~1\…），fs.realpathSync 会保留
+    // 该短名形态；而被测服务的 cwd 取自 git rev-parse --show-toplevel 的长名输出，两者
+    // 字符串永不相等。按 dev+ino 比对目录身份，不受短名/长名、符号链接与大小写影响。
+    const identify = (target) => {
+        try { const stat = fs.statSync(target); return `${stat.dev}:${stat.ino}`; } catch { return null; }
+    };
+    const targetId = identify(root);
     const isTargetCwd = (cwd) => {
-        if (!cwd) return false;
-        try { return fs.realpathSync(cwd) === realRoot; } catch { return path.resolve(cwd) === realRoot; }
+        if (!cwd || !targetId) return false;
+        return identify(cwd) === targetId;
     };
     cp.execFile = (file, args, options, callback) => {
         const target = Boolean(options && options.cwd) && isTargetCwd(options.cwd);
