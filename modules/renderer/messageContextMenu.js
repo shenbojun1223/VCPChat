@@ -1,8 +1,9 @@
 import { reconcileEditedAssistantSegments } from '../chat/hostedToolHistory.js';
+import { identifyToolCard, removeToolCard, toolCardRevision } from './toolCardHistoryEdit.js';
 // modules/renderer/messageContextMenu.js
 import { effectiveContextHistory, isContextCheckpoint } from '../chat/contextCompactionState.js';
 import { assertContextWithinLimit } from '../chat/contextCompactionService.js';
-import { assembleRequestMessages } from '../chat/chatContextPipeline.js';
+import { assembleRequestMessages, joinAgentTopicHistoryPath } from '../chat/chatContextPipeline.js';
 
 /** Creates one context-menu state owner for one MessageRenderer instance. */
 export function createMessageContextMenu() {
@@ -199,8 +200,60 @@ function showContextMenu(event, messageItem, message) {
         }
     }
 
+    const toolCard = !isThinkingOrStreaming && message.role === 'assistant'
+        && !messageItem.classList.contains('message-item-editing')
+        && identifyToolCard(event.target, messageItem);
+    if (toolCard) {
+        const { hashToolCard, isMessageActive, updateMessageContent } = contextMenuDependencies;
+        const { historyMutationAuthority } = mainRefs;
+        const itemId = currentSelectedItemVal?.id;
+        const itemType = currentSelectedItemVal?.type;
+        const topicId = currentTopicIdVal;
+        const revision = toolCardRevision(message);
+        const scopeIsCurrent = () => {
+            const active = mainRefs.currentSelectedItemRef?.get();
+            return active?.id === itemId && active?.type === itemType && mainRefs.currentTopicIdRef?.get() === topicId;
+        };
+        const isEditable = () => scopeIsCurrent() && messageItem.isConnected
+            && !['streaming', 'thinking', 'message-item-editing'].some(state => messageItem.classList.contains(state))
+            && !isMessageActive?.(message.id);
+        const displayIsCurrent = () => toolCardRevision(messageItem._vcpMessageModel) === revision;
+        const result = toolCard.kind === 'result';
+        const option = ownerDocument.createElement('div');
+        option.classList.add('context-menu-item', 'danger-item');
+        option.textContent = result ? '仅删除此工具结果' : '仅删除此工具调用';
+        option.title = result ? '保留工具调用及其他结果' : '保留工具结果；不会撤销工具已执行的操作';
+        option.addEventListener('click', async () => {
+            closeContextMenu();
+            try {
+                if (!itemId || !topicId || !historyMutationAuthority || !hashToolCard || !updateMessageContent) {
+                    throw new Error('当前会话不支持工具卡删除');
+                }
+                if (!isEditable() || !displayIsCurrent()) throw new Error('消息已变化，请重新打开菜单');
+                const commit = await historyMutationAuthority.mutate({ itemId, itemType, topicId, category: 'tool-card-delete' }, history => {
+                    const index = history.findIndex(entry => entry?.id === message.id);
+                    if (!isEditable() || index < 0 || toolCardRevision(history[index]) !== revision) {
+                        throw new Error('消息已变化，请重新打开菜单');
+                    }
+                    const replacement = removeToolCard(history[index], toolCard, hashToolCard);
+                    if (!replacement) throw new Error('无法唯一定位这张卡片，未删除任何内容');
+                    const next = history.slice();
+                    next[index] = { ...replacement, updatedAt: Date.now() };
+                    return next;
+                });
+                if (!scopeIsCurrent()) return;
+                const saved = commit.history.find(entry => entry?.id === message.id);
+                mainRefs.currentChatHistoryRef.set([...commit.history]);
+                if (saved && messageItem.isConnected) messageItem._vcpMessageModel = saved;
+                if (saved) updateMessageContent(message.id, saved.content);
+                uiHelper?.showToastNotification?.(result ? '已删除此工具结果' : '已删除此工具调用', 'success');
+            } catch (error) {
+                uiHelper?.showToastNotification?.(error.message, 'warning');
+            }
+        });
+        menu.appendChild(option);
     // For non-thinking/non-streaming messages (including errors and completed messages)
-    if (!isThinkingOrStreaming) {
+    } else if (!isThinkingOrStreaming) {
         const isEditing = messageItem.classList.contains('message-item-editing');
         const textarea = isEditing ? messageItem.querySelector('.message-edit-textarea') : null;
 
@@ -455,7 +508,7 @@ function showContextMenu(event, messageItem, message) {
                     const currentTheme = ownerDocument.body.classList.contains('light-theme') ? 'light' : 'dark';
 
                     if (electronAPI && typeof electronAPI.openTextInNewWindow === 'function') {
-                        electronAPI.openTextInNewWindow(contentString, windowTitle, currentTheme);
+                        await electronAPI.openTextInNewWindow(contentString, windowTitle, currentTheme, result.assistantSegments);
                     }
                 } else {
                     console.error("获取原始消息内容失败:", result.error);
@@ -805,7 +858,7 @@ function toggleEditMode(messageItem, message) {
                 // 重新启动文件监控（即使保存失败）
                 if (electronAPI.watcherStart && currentSelectedItemVal.config?.agentDataPath) {
                     try {
-                        const historyFilePath = `${currentSelectedItemVal.config.agentDataPath}\\topics\\${currentTopicIdVal}\\history.json`;
+                        const historyFilePath = joinAgentTopicHistoryPath(currentSelectedItemVal.config.agentDataPath, currentTopicIdVal);
                         await electronAPI.watcherStart(historyFilePath, currentSelectedItemVal.id, currentTopicIdVal, watcherLeaseToken);
                     } catch (watcherError) {
                         console.error('[EditMode] Failed to restart watcher after save failure:', watcherError);
@@ -845,7 +898,7 @@ function toggleEditMode(messageItem, message) {
 
             if (electronAPI.watcherStart && currentSelectedItemVal.config?.agentDataPath) {
                 try {
-                    const historyFilePath = `${currentSelectedItemVal.config.agentDataPath}\\topics\\${currentTopicIdVal}\\history.json`;
+                    const historyFilePath = joinAgentTopicHistoryPath(currentSelectedItemVal.config.agentDataPath, currentTopicIdVal);
                     const watcherResult = await electronAPI.watcherStart(
                         historyFilePath,
                         currentSelectedItemVal.id,
@@ -1350,7 +1403,7 @@ async function handleRegenerateResponseOwned(originalAssistantMessage, admission
             isGroupMessage: false,
             ...(admissionToken ? { admissionToken } : {}),
         };
-        const { messagesForVCP } = await assembleRequestMessages({
+        const { messagesForVCP, hostedNativeFc } = await assembleRequestMessages({
             electronAPI, tavernEngine: ownerWindow.TavernRulesEngine, agentConfig,
             history: historyForRegeneration, context,
             currentUserMessage: [...historyForRegeneration].reverse().find(msg => msg.role === 'user'),
@@ -1394,7 +1447,7 @@ async function handleRegenerateResponseOwned(originalAssistantMessage, admission
             modelConfigForVCP,
             regenerationThinkingMessage.id,
             false, // isGroupCall - legacy
-            context // Pass the correct context
+            hostedNativeFc ? { ...context, hostedNativeFc } : context
         );
 
         if (modelConfigForVCP.stream) {

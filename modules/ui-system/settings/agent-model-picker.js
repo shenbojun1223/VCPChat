@@ -48,7 +48,7 @@ export function mountTypedModelPicker(form, {
     try {
         picker = api.mountAgentModelPicker(host, {
             trigger,
-            label: inputId === 'agentModel'
+            label: inputId === 'inputOptimizationModel' ? '选择输入优化模型' : inputId === 'agentModel'
                 ? '选择模型'
                 : inputId === 'groupUnifiedModelInput'
                     ? '选择群组统一模型'
@@ -206,6 +206,42 @@ export function mountTypedMermaidRepairModelPicker(form) {
         marker: 'vcpTypedMermaidRepairModelPicker',
         scopeLabel: 'mermaid-repair-model-picker-production',
         eventKind: 'mermaid-repair',
+        portalZIndex: 'calc(var(--vcp-ui-z-overlay, 1400) + 1)',
+    });
+}
+
+export function mountTypedInputOptimizationModelPicker(form) {
+    mountTypedModelPicker(form, {
+        inputId: 'inputOptimizationModel',
+        triggerId: 'openInputOptimizationModelSelectBtn',
+        refreshButtonId: 'refreshInputOptimizationModelsBtn',
+        marker: 'vcpTypedInputOptimizationModelPicker',
+        scopeLabel: 'input-optimization-model-picker-production',
+        eventKind: 'input-optimization',
+        portalZIndex: 'calc(var(--vcp-ui-z-overlay, 1400) + 1)',
+    });
+}
+
+export function mountTypedMusicLyricsTranslateModelPicker(form) {
+    mountTypedModelPicker(form, {
+        inputId: 'musicLyricsTranslateModel',
+        triggerId: 'openMusicLyricsTranslateModelSelectBtn',
+        refreshButtonId: 'refreshMusicLyricsTranslateModelsBtn',
+        marker: 'vcpTypedMusicLyricsTranslateModelPicker',
+        scopeLabel: 'music-lyrics-translate-model-picker-production',
+        eventKind: 'music-lyrics-translate',
+        portalZIndex: 'calc(var(--vcp-ui-z-overlay, 1400) + 1)',
+    });
+}
+
+export function mountTypedDesktopWidgetModelPicker(form) {
+    mountTypedModelPicker(form, {
+        inputId: 'desktopWidgetModel',
+        triggerId: 'openDesktopWidgetModelSelectBtn',
+        refreshButtonId: 'refreshDesktopWidgetModelsBtn',
+        marker: 'vcpTypedDesktopWidgetModelPicker',
+        scopeLabel: 'desktop-widget-model-picker-production',
+        eventKind: 'desktop-widget',
         portalZIndex: 'calc(var(--vcp-ui-z-overlay, 1400) + 1)',
     });
 }

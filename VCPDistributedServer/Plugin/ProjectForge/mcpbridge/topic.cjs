@@ -60,7 +60,9 @@ const schema = (properties = {}, required = [], constraints = {}) => ({
     ...constraints,
 });
 
-function defineTopicTool(name, plugin, command, description, inputSchema, readOnly, toArgs = args => args) {
+const hasOwnArg = (args, key) => Object.prototype.hasOwnProperty.call(args, key) && args[key] !== undefined;
+
+function defineTopicTool(name, plugin, command, description, inputSchema, readOnly, toArgs = args => args, validate = undefined) {
     return {
         name,
         plugin,
@@ -68,6 +70,7 @@ function defineTopicTool(name, plugin, command, description, inputSchema, readOn
         description,
         inputSchema,
         toArgs,
+        ...(validate ? { validate } : {}),
         annotations: {
             readOnlyHint: readOnly,
             destructiveHint: false,
@@ -185,7 +188,7 @@ const topicTools = [
         'ts_reply_to_topic',
         'TopicSponsor',
         'ReplyToTopic',
-        '向已有话题留言（传 topicId，省略 mode），或从当前话题向目标 Agent 派工创建独立任务话题（传 mode="new_topic"、sourceTopicId、targetAgent，不传 topicId）。支持可选 riverLast（从源话题提取最近 N 轮干净对话）与 contextItems（附加结构化代码切片/诊断/工具结果），自动封装为 VChat 原生 [VCP_TOPIC_RIVER_V2] 折叠引用卡。',
+        '向已有话题留言（传 topicId，省略 mode，且不传 targetAgent/topicName/flowlock），或从当前话题向目标 Agent 派工创建独立任务话题（传 mode="new_topic"、sourceTopicId、targetAgent，不传 topicId）；须至少传 senderId 或 senderName 其一。支持可选 riverLast（从源话题提取最近 N 轮干净对话）与 contextItems（附加结构化代码切片/诊断/工具结果），自动封装为 VChat 原生 [VCP_TOPIC_RIVER_V2] 折叠引用卡。',
         schema(
             {
                 message: contentText,
@@ -202,30 +205,6 @@ const topicTools = [
                 contextItems: { type: 'array', minItems: 1, maxItems: 16, items: contextItemSchema },
             },
             ['message'],
-            {
-                allOf: [
-                    { anyOf: [{ required: ['senderId'] }, { required: ['senderName'] }] },
-                    {
-                        oneOf: [
-                            {
-                                required: ['topicId'],
-                                not: {
-                                    anyOf: [
-                                        { required: ['mode'] },
-                                        { required: ['targetAgent'] },
-                                        { required: ['topicName'] },
-                                        { required: ['flowlock'] },
-                                    ],
-                                },
-                            },
-                            {
-                                required: ['mode', 'sourceTopicId', 'targetAgent'],
-                                not: { required: ['topicId'] },
-                            },
-                        ],
-                    },
-                ],
-            },
         ),
         false,
         args => ({
@@ -239,6 +218,28 @@ const topicTools = [
             message: args.message,
             flowlock: args.flowlock,
         }),
+        args => {
+            if (!hasOwnArg(args, 'senderId') && !hasOwnArg(args, 'senderName')) {
+                throw new Error('Invalid arguments for ts_reply_to_topic: must specify senderId or senderName');
+            }
+            if (args.mode === 'new_topic') {
+                if (hasOwnArg(args, 'topicId')) {
+                    throw new Error('Invalid arguments for ts_reply_to_topic: topicId is not allowed when mode="new_topic"');
+                }
+                const missing = ['sourceTopicId', 'targetAgent'].filter(field => !hasOwnArg(args, field));
+                if (missing.length) {
+                    throw new Error(`Invalid arguments for ts_reply_to_topic: mode="new_topic" requires ${missing.join(', ')}`);
+                }
+                return;
+            }
+            if (!hasOwnArg(args, 'topicId')) {
+                throw new Error('Invalid arguments for ts_reply_to_topic: must specify topicId or mode="new_topic"');
+            }
+            const forbidden = ['mode', 'targetAgent', 'topicName', 'flowlock'].filter(field => hasOwnArg(args, field));
+            if (forbidden.length) {
+                throw new Error(`Invalid arguments for ts_reply_to_topic: ${forbidden.join(', ')} not allowed when replying to topicId`);
+            }
+        },
     ),
     defineTopicTool(
         'tm_list_topics',
@@ -564,10 +565,14 @@ function resolveDefaultLocalAppDataDir(config) {
 }
 
 function createTopicClient(config = {}) {
-    const baseUrl = normalizeVcpUrl(config.vcpUrl || DEFAULT_VCP_URL);
-    const endpoint = `${baseUrl}/v1/human/tool`;
-    const apiKey = typeof config.vcpKey === 'string' ? config.vcpKey.trim() : '';
-    if (!apiKey) throw new Error('enableTopic requires vcpKey or VCP_API_KEY');
+    const url = new URL(normalizeVcpUrl(config.vcpUrl || DEFAULT_VCP_URL));
+    const port = Number(url.port || (url.protocol === 'https:' ? 443 : 80)) + 2;
+    if (port > 65535) throw new RangeError('VCP main port + 2 exceeds the HumanTool port range');
+    url.port = String(port);
+
+    const endpoint = `${url.origin}/v1/human/tool`;
+    const apiKey = typeof config.vcpToolKey === 'string' ? config.vcpToolKey.trim() : '';
+    if (!apiKey) throw new Error('enableTopic requires vcpToolKey or VCP_TOOL_KEY');
     const timeoutMs = Number.isInteger(config.topicTimeoutMs) && config.topicTimeoutMs > 0
         ? config.topicTimeoutMs
         : DEFAULT_TIMEOUT_MS;
@@ -592,6 +597,7 @@ function createTopicClient(config = {}) {
         try {
             const response = await fetch(endpoint, {
                 method: 'POST',
+                redirect: 'error',
                 headers: {
                     'Content-Type': 'text/plain; charset=utf-8',
                     'Authorization': `Bearer ${apiKey}`,

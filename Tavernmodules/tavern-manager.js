@@ -209,6 +209,7 @@
                     <input type="text" class="tavern-popover-search-input" placeholder="搜索规则名称或标签..." spellcheck="false" autocomplete="off">
                     <button type="button" class="tavern-popover-search-clear" title="清空搜索" aria-label="清空搜索">×</button>
                 </div>
+                <div class="tavern-popover-runtime" hidden></div>
                 <div class="tavern-popover-body"></div>
                 <div class="tavern-popover-footer">
                     <span>开启的规则将用于下一次回复</span>
@@ -310,6 +311,7 @@
                 const availableHeight = Math.max(80, rect.top - viewportMargin - composerGap);
                 popover.style.width = `${width}px`;
                 popover.style.maxHeight = `${availableHeight}px`;
+                this._syncRuntimePadding();
                 const top = Math.max(viewportMargin, rect.top - popover.offsetHeight - composerGap);
                 const preferredLeft = alignRight ? rect.right - width : rect.left;
                 const left = Math.max(viewportMargin, Math.min(preferredLeft, window.innerWidth - width - viewportMargin));
@@ -318,14 +320,53 @@
             } else {
                 popover.style.right = '20px';
                 popover.style.bottom = '80px';
+                this._syncRuntimePadding();
+            }
+        },
+
+        _syncRuntimePadding() {
+            if (!this.popoverEl) return;
+            const runtimeSlot = this.popoverEl.querySelector('.tavern-popover-runtime');
+            const body = this.popoverEl.querySelector('.tavern-popover-body');
+            if (!runtimeSlot || runtimeSlot.hidden || !body) return;
+            runtimeSlot.style.paddingRight = '';
+            const runtimeRow = runtimeSlot.querySelector('.tavern-rule-row');
+            const bodyRow = body.querySelector('.tavern-rule-row');
+            if (runtimeRow && bodyRow) {
+                const deltaRight = runtimeRow.getBoundingClientRect().right - bodyRow.getBoundingClientRect().right;
+                if (Math.abs(deltaRight) > 0.2) {
+                    runtimeSlot.style.paddingRight = `${4 + deltaRight}px`;
+                    return;
+                }
+            }
+            const scrollbarGap = body.offsetWidth - body.clientWidth;
+            if (scrollbarGap > 0) {
+                runtimeSlot.style.paddingRight = `${4 + scrollbarGap}px`;
             }
         },
 
         _renderPopoverList(query = '') {
             if (!this.popoverEl) return;
             const body = this.popoverEl.querySelector('.tavern-popover-body');
+            let runtimeSlot = this.popoverEl.querySelector('.tavern-popover-runtime');
+            if (!runtimeSlot && body?.parentNode) {
+                runtimeSlot = this.popoverEl.ownerDocument.createElement('div');
+                runtimeSlot.className = 'tavern-popover-runtime';
+                runtimeSlot.hidden = true;
+                body.parentNode.insertBefore(runtimeSlot, body);
+            }
+            const setRuntimeVisible = (visible) => {
+                if (!runtimeSlot) return;
+                if (!visible) runtimeSlot.innerHTML = '';
+                runtimeSlot.hidden = !visible;
+            };
+            const syncPopoverPosition = () => {
+                if (this.popoverAnchorEl) this._positionPopover(this.popoverAnchorEl);
+                else this._syncRuntimePadding();
+            };
             const rules = this.store.rules || [];
             if (rules.length === 0) {
+                setRuntimeVisible(false);
                 body.innerHTML = `
                     <div class="tavern-popover-empty">
                         <div>还没有任何规则</div>
@@ -337,6 +378,7 @@
                     this.hidePopover();
                     this.openManagerModal();
                 });
+                syncPopoverPosition();
                 return;
             }
 
@@ -344,32 +386,39 @@
             const filteredRules = rules.filter(rule => {
                 if (!q) return true;
                 const name = (rule.name || '').toLowerCase();
-                const typeText = (TYPE_LABELS[rule.type] || rule.type || '').toLowerCase();
+                const typeText = (rule.runtimeSwitch ? '请求开关' : (TYPE_LABELS[rule.type] || rule.type || '')).toLowerCase();
                 const scopeText = (SCOPE_LABELS[rule.scope || 'global'] || rule.scope || '').toLowerCase();
                 const builtinText = rule.isBuiltin ? '官方预置' : '';
                 return name.includes(q) || typeText.includes(q) || scopeText.includes(q) || builtinText.includes(q);
             });
 
             if (filteredRules.length === 0) {
+                setRuntimeVisible(false);
                 body.innerHTML = `
                     <div class="tavern-popover-empty">
                         <div>未找到匹配的规则</div>
                     </div>
                 `;
+                syncPopoverPosition();
                 return;
             }
 
-            // 仅排序过滤后的显示副本，不改变存储及规则执行顺序。
+            // runtimeSwitch 规则固定分封在顶部独立槽，不随开启/关闭分组跳动，亦不挤占下方普通规则流。
+            const runtimeRules = filteredRules.filter(rule => rule.runtimeSwitch === true);
+            const normalRules = filteredRules.filter(rule => rule.runtimeSwitch !== true);
+            // 仅排序过滤后的普通规则显示副本，不改变存储及规则执行顺序。
             // 与开关保持一致：只有 enabled === false 才视为关闭；同组保留原顺序。
-            filteredRules.sort((a, b) => Number(a.enabled === false) - Number(b.enabled === false));
+            normalRules.sort((a, b) => Number(a.enabled === false) - Number(b.enabled === false));
 
+            if (runtimeSlot) runtimeSlot.innerHTML = '';
             body.innerHTML = '';
-            filteredRules.forEach(rule => {
+
+            const appendRuleRow = (rule, container) => {
                 // 仅捕获 ID;saveStore 后 this.store 会被整体替换,
                 // 闭包里直接持有 rule 引用会指向"游魂对象",改了也不会被持久化
                 const ruleId = rule.id;
                 const row = document.createElement('div');
-                row.className = 'tavern-rule-row';
+                row.className = rule.runtimeSwitch ? 'tavern-rule-row tavern-runtime-row' : 'tavern-rule-row';
                 row.setAttribute('role', 'option');
                 row.setAttribute('data-rule-id', ruleId);
                 const typeTagClass = rule.type === 'system_suffix' ? 'tag-system'
@@ -379,7 +428,7 @@
                     <div class="tavern-rule-info">
                         <span class="tavern-rule-name" title="${escapeHtml(rule.name || '未命名规则')}">${escapeHtml(rule.name || '未命名规则')}</span>
                         <div class="tavern-rule-meta">
-                            <span class="tavern-rule-tag ${typeTagClass}">${TYPE_LABELS[rule.type] || rule.type}</span>
+                            <span class="tavern-rule-tag ${typeTagClass}">${rule.runtimeSwitch ? '请求开关' : (TYPE_LABELS[rule.type] || rule.type)}</span>
                             <span class="tavern-rule-tag ${scopeTagClass}">${SCOPE_LABELS[rule.scope || 'global']}</span>
                             ${rule.type === 'context_inject' ? `<span class="tavern-rule-tag">${rule.role === 'assistant' ? 'AI' : '用户'} · 深度 ${rule.depth || 0}</span>` : ''}
                             ${rule.isBuiltin ? '<span class="tavern-rule-tag tag-builtin">官方预置</span>' : ''}
@@ -483,7 +532,7 @@
                     });
                     paint(selected);
                     row.appendChild(capsule);
-                    body.appendChild(row);
+                    container.appendChild(row);
                     return;
                 }
                 row.addEventListener('click', (e) => {
@@ -522,8 +571,13 @@
                         checkbox.disabled = false;
                     }
                 });
-                body.appendChild(row);
-            });
+                container.appendChild(row);
+            };
+
+            runtimeRules.forEach(rule => appendRuleRow(rule, runtimeSlot || body));
+            setRuntimeVisible(runtimeRules.length > 0);
+            normalRules.forEach(rule => appendRuleRow(rule, body));
+            syncPopoverPosition();
         },
 
         // ====================== Manager Modal ======================
@@ -579,14 +633,7 @@
         },
 
         closeManagerModal() {
-            const zoomModal = document.getElementById('tavernContentZoomModal');
-            if (zoomModal) {
-                if (typeof zoomModal._closeModal === 'function') {
-                    zoomModal._closeModal();
-                } else {
-                    zoomModal.remove();
-                }
-            }
+            window.VCPTextZoom?.closeAll?.();
             if (this.sortableInstance) {
                 this.sortableInstance.destroy();
                 this.sortableInstance = null;
@@ -616,16 +663,17 @@
             rules.forEach(rule => {
                 const item = document.createElement('div');
                 item.className = 'tavern-manager-list-item';
+                if (rule.runtimeSwitch) item.classList.add('tavern-runtime-rule');
                 item.setAttribute('data-id', rule.id);
                 if (rule.id === this.selectedRuleId) item.classList.add('selected');
                 if (rule.enabled === false) item.classList.add('disabled');
                 const typeTagClass = rule.type === 'system_suffix' ? 'tag-system'
                                     : rule.type === 'user_suffix' ? 'tag-user' : 'tag-context';
                 item.innerHTML = `
-                    <span class="tavern-rule-tag ${typeTagClass}" style="flex-shrink:0;">${TYPE_LABELS[rule.type] || rule.type}</span>
+                    <span class="tavern-rule-tag ${typeTagClass}" style="flex-shrink:0;">${rule.runtimeSwitch ? '请求开关' : (TYPE_LABELS[rule.type] || rule.type)}</span>
                     ${rule.isBuiltin ? '<span class="tavern-rule-tag" style="flex-shrink:0;">官方</span>' : ''}
                     <span class="item-name">${escapeHtml(rule.name || '未命名规则')}</span>
-                    <div class="tavern-drag-handle" title="长按整行或拖拽手柄排序">
+                    ${rule.runtimeSwitch ? '' : `<div class="tavern-drag-handle" title="长按整行或拖拽手柄排序">
                         <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                             <circle cx="9" cy="12" r="1"></circle>
                             <circle cx="9" cy="5" r="1"></circle>
@@ -634,7 +682,7 @@
                             <circle cx="15" cy="5" r="1"></circle>
                             <circle cx="15" cy="19" r="1"></circle>
                         </svg>
-                    </div>
+                    </div>`}
                 `;
                 item.addEventListener('click', (e) => {
                     // 如果点击的是拖拽手柄，不触发选中
@@ -649,6 +697,7 @@
             // 初始化 Sortable
             if (window.Sortable) {
                 this.sortableInstance = window.Sortable.create(list, {
+                    draggable: '.tavern-manager-list-item:not(.tavern-runtime-rule)',
                     delay: 300, // 长按 300ms 触发拖拽
                     delayOnTouchOnly: false, // 桌面端也支持长按
                     touchStartThreshold: 5,
@@ -702,6 +751,64 @@
             const rule = (this.store.rules || []).find(r => r.id === this.selectedRuleId);
             if (!rule) {
                 panel.innerHTML = `<div class="tavern-manager-edit-empty">在左侧选择或新建一条规则</div>`;
+                return;
+            }
+            if (rule.runtimeSwitch) {
+                panel.innerHTML = `
+                    <div class="tavern-form-row">
+                        <label>${escapeHtml(rule.name)}</label>
+                        <div class="tavern-help-text">${escapeHtml(rule.description)}</div>
+                    </div>
+                    <div class="tavern-form-row-inline">
+                        <div>
+                            <label for="tavern-hosted-fc-scope">作用范围</label>
+                            <select id="tavern-hosted-fc-scope" data-field="scope">
+                                <option value="agent" ${rule.scope === 'agent' ? 'selected' : ''}>仅单聊</option>
+                                <option value="group" ${rule.scope === 'group' ? 'selected' : ''}>仅群聊</option>
+                                <option value="global" ${rule.scope === 'global' ? 'selected' : ''}>全局（单聊＋群聊）</option>
+                            </select>
+                        </div>
+                        <div class="tavern-form-toggle-cell">
+                            <label for="tavern-hosted-fc-enabled">默认启用</label>
+                            <label class="tavern-switch tavern-switch-large">
+                                <input id="tavern-hosted-fc-enabled" data-field="enabled" type="checkbox" ${rule.enabled ? 'checked' : ''}>
+                                <span class="tavern-slider"></span>
+                            </label>
+                        </div>
+                    </div>
+                    <div class="tavern-form-row tavern-form-row--content">
+                        <div class="tavern-form-row-header">
+                            <label for="tavern-hosted-fc-description">工具描述（function.description）</label>
+                            <button type="button" class="tavern-content-zoom-btn" data-action="zoom-content">放大编辑</button>
+                        </div>
+                        <textarea id="tavern-hosted-fc-description" data-field="description" maxlength="4000">${escapeHtml(rule.functionDescription)}</textarea>
+                        <div class="tavern-help-text">仅随 vcptools 工具声明发送，不追加到系统提示词；留空恢复内置描述。</div>
+                    </div>
+                    <div class="tavern-edit-actions"><button type="button" class="save-button" data-action="save">保存</button></div>`;
+                const description = panel.querySelector('[data-field="description"]');
+                window.VCPTextZoom?.attach(description, { button: panel.querySelector('[data-action="zoom-content"]'), title: '工具描述' });
+                const save = panel.querySelector('[data-action="save"]');
+                save.addEventListener('click', async () => {
+                    const modal = this.modalEl;
+                    save.disabled = true;
+                    try {
+                        const result = await getApi().tavernSaveHostedNativeFc({
+                            enabled: panel.querySelector('[data-field="enabled"]').checked,
+                            scope: panel.querySelector('[data-field="scope"]').value,
+                            description: description.value,
+                        });
+                        if (!result?.success) throw new Error(result?.error || '保存失败');
+                        if (this.modalEl !== modal) return;
+                        this.store = result.store;
+                        this._renderManagerList();
+                        if (save.isConnected) this._renderManagerEditPanel();
+                        window.uiHelperFunctions?.showToastNotification?.('原生 FC 设置已保存', 'success');
+                    } catch (error) {
+                        window.uiHelperFunctions?.showToastNotification?.(error.message, 'error');
+                    } finally {
+                        save.disabled = false;
+                    }
+                });
                 return;
             }
             const isContext = rule.type === 'context_inject';
@@ -803,159 +910,34 @@
 
             const contentTextarea = panel.querySelector('textarea[data-field="content"]');
             const zoomBtn = panel.querySelector('[data-action="zoom-content"]');
-            const triggerZoom = () => {
-                const nameInput = panel.querySelector('input[data-field="name"]');
-                const ruleName = nameInput ? nameInput.value : (rule.name || '');
-                this.openContentZoomModal(contentTextarea, ruleName);
-            };
-
-            if (zoomBtn && contentTextarea) {
+            if (contentTextarea && window.VCPTextZoom) {
+                window.VCPTextZoom.attach(contentTextarea, {
+                    button: zoomBtn,
+                    title: '注入内容',
+                    badge: () => {
+                        const nameInput = panel.querySelector('input[data-field="name"]');
+                        return nameInput ? nameInput.value : (rule.name || '');
+                    },
+                    placeholder: '在此编辑注入内容...'
+                });
+            } else if (zoomBtn && contentTextarea) {
+                const triggerZoom = () => {
+                    const nameInput = panel.querySelector('input[data-field="name"]');
+                    const ruleName = nameInput ? nameInput.value : (rule.name || '');
+                    this.openContentZoomModal(contentTextarea, ruleName);
+                };
                 zoomBtn.addEventListener('click', triggerZoom);
                 contentTextarea.addEventListener('dblclick', triggerZoom);
             }
         },
 
         openContentZoomModal(textarea, ruleName = '') {
-            if (!textarea) return;
-            const existing = document.getElementById('tavernContentZoomModal');
-            if (existing) {
-                if (typeof existing._closeModal === 'function') {
-                    existing._closeModal();
-                } else {
-                    existing.remove();
-                }
-            }
-
-            const isLight = document.body.classList.contains('light-theme')
-                || document.documentElement.classList.contains('light-theme')
-                || document.body.getAttribute('data-vcp-theme') === 'light'
-                || document.documentElement.getAttribute('data-vcp-theme') === 'light';
-
-            const modal = document.createElement('div');
-            modal.id = 'tavernContentZoomModal';
-            modal.className = `modal tavern-content-zoom-modal active ${isLight ? 'light-theme' : ''}`;
-            if (isLight) modal.dataset.vcpTheme = 'light';
-
-            const rawVal = textarea.value || '';
-            const initialStart = typeof textarea.selectionStart === 'number' ? textarea.selectionStart : rawVal.length;
-            const initialEnd = typeof textarea.selectionEnd === 'number' ? textarea.selectionEnd : rawVal.length;
-
-            const calcStats = (val) => {
-                const chars = val.length;
-                const lines = val ? val.split('\n').length : 0;
-                return `${lines} 行 · ${chars} 字符`;
-            };
-
-            const titleId = 'tavernContentZoomTitle';
-            modal.innerHTML = `
-                <div class="modal-content tavern-content-zoom-dialog" role="dialog" aria-modal="true" aria-labelledby="${titleId}">
-                    <div class="tavern-content-zoom-header">
-                        <div class="tavern-content-zoom-title-group">
-                            <span class="tavern-content-zoom-title" id="${titleId}">注入内容 · 放大编辑</span>
-                            ${ruleName ? `<span class="tavern-content-zoom-rule-badge">${escapeHtml(ruleName)}</span>` : ''}
-                            <span class="tavern-content-zoom-stats">${calcStats(rawVal)}</span>
-                        </div>
-                        <div class="tavern-content-zoom-actions">
-                            <button type="button" class="tavern-content-zoom-tool-btn tavern-zoom-wrap-btn active" title="切换自动换行">自动换行: 开</button>
-                            <button type="button" class="tavern-content-zoom-tool-btn tavern-zoom-copy-btn" title="复制全部内容">复制内容</button>
-                            <span class="close-button tavern-content-zoom-close" title="关闭 (Esc)">×</span>
-                        </div>
-                    </div>
-                    <div class="tavern-content-zoom-body">
-                        <textarea class="tavern-content-zoom-editor is-wrapped" placeholder="在此编辑注入内容...">${escapeHtml(rawVal)}</textarea>
-                    </div>
-                    <div class="tavern-content-zoom-footer">
-                        <div class="tavern-content-zoom-hint">
-                            <span>提示：实时双向同步，支持 <kbd>Esc</kbd> 退出或 <kbd>Ctrl+Enter</kbd> 完成</span>
-                        </div>
-                        <div class="tavern-content-zoom-footer-actions">
-                            <button type="button" class="tavern-content-zoom-btn-confirm">完成</button>
-                        </div>
-                    </div>
-                </div>
-            `;
-
-            document.body.appendChild(modal);
-
-            const editor = modal.querySelector('.tavern-content-zoom-editor');
-            const stats = modal.querySelector('.tavern-content-zoom-stats');
-            const wrapBtn = modal.querySelector('.tavern-zoom-wrap-btn');
-            const copyBtn = modal.querySelector('.tavern-zoom-copy-btn');
-            const closeBtn = modal.querySelector('.tavern-content-zoom-close');
-            const confirmBtn = modal.querySelector('.tavern-content-zoom-btn-confirm');
-
-            editor.addEventListener('input', () => {
-                textarea.value = editor.value;
-                try {
-                    textarea.dispatchEvent(new Event('input', { bubbles: true }));
-                } catch (_) {}
-                stats.textContent = calcStats(editor.value);
+            if (!textarea || !window.VCPTextZoom) return null;
+            return window.VCPTextZoom.open(textarea, {
+                title: '注入内容',
+                badge: ruleName,
+                placeholder: '在此编辑注入内容...'
             });
-
-            wrapBtn.addEventListener('click', () => {
-                const isWrap = editor.classList.toggle('is-wrapped');
-                wrapBtn.classList.toggle('active', isWrap);
-                wrapBtn.textContent = `自动换行: ${isWrap ? '开' : '关'}`;
-            });
-
-            let copyResetTimer = null;
-            copyBtn.addEventListener('click', async () => {
-                try {
-                    await navigator.clipboard.writeText(editor.value);
-                    copyBtn.textContent = '已复制!';
-                } catch (e) {
-                    copyBtn.textContent = '复制失败';
-                }
-                if (copyResetTimer) clearTimeout(copyResetTimer);
-                copyResetTimer = setTimeout(() => {
-                    copyBtn.textContent = '复制内容';
-                    copyResetTimer = null;
-                }, 1500);
-            });
-
-            let isClosed = false;
-            const closeModal = () => {
-                if (isClosed) return;
-                isClosed = true;
-                if (copyResetTimer) {
-                    clearTimeout(copyResetTimer);
-                    copyResetTimer = null;
-                }
-                window.removeEventListener('keydown', onKeyDown);
-                modal._closeModal = null;
-                modal.remove();
-                try {
-                    textarea.focus();
-                } catch (_) {}
-            };
-            modal._closeModal = closeModal;
-
-            const onKeyDown = (e) => {
-                if (e.isComposing || e.keyCode === 229) return;
-                if (e.key === 'Escape') {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    closeModal();
-                } else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    closeModal();
-                }
-            };
-
-            window.addEventListener('keydown', onKeyDown);
-            closeBtn.addEventListener('click', closeModal);
-            confirmBtn.addEventListener('click', closeModal);
-            modal.addEventListener('click', (e) => {
-                if (e.target === modal) closeModal();
-            });
-
-            setTimeout(() => {
-                try {
-                    editor.focus();
-                    editor.setSelectionRange(initialStart, initialEnd);
-                } catch (_) {}
-            }, 30);
         },
 
         _addNewRule(type) {

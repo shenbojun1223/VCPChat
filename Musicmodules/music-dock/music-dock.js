@@ -103,6 +103,7 @@
     </div></div>
     <div class="md-slots">
       <button class="md-slot md-sleep" type="button" data-md="sleep" hidden>${icon('moon', 14)}<span data-md="sleep-t"></span></button>
+                  <button class="md-slot" type="button" data-md="immersive" aria-label="沉浸模式" aria-pressed="false" title="进入沉浸模式" hidden><svg class="md-i" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M12 3 21 12 12 21 3 12Z"/></svg></button>
       <button class="md-slot" type="button" data-md="mode"></button>
       <button class="md-slot md-stage-slot" type="button" data-md="stage" aria-label="歌词舞台" aria-pressed="false" title="进入歌词舞台">${icon('sparkle', 18)}</button>
       <button class="md-slot md-more" type="button" data-md="more" aria-label="更多操作" title="播放列表、喜欢、音效、音量" aria-expanded="false" aria-controls="music-dock-quick">${icon('ellipsis', 18)}</button>
@@ -338,6 +339,9 @@
             return classes.contains('light-theme');
         };
         const currentGlow = (light = dockLight()) => {
+            if (!stageActive() && document.body.classList.contains('music-skin-prism')) {
+                return light ? ['#ce546e', '#f4e6e9', '#faf8f3'] : ['#c81d3d', '#341923', '#161922'];
+            }
             const mode = stageActive() ? app.stageHost?.modeId : null;
             const custom = stageActive() && document.getElementById('music-stage')?.classList.contains('stage-theme-custom');
             return (!custom && SCENE_GLOW[light ? 'light' : 'dark'][mode]) || glowFromAccent(themeAccent(), light);
@@ -386,6 +390,7 @@
             document.body.classList.toggle('music-fl-low', !fluid);
             host.classList.toggle('md-q-ultimate', global.MusicStageConfig?.get?.()?.quality === 'ultimate');
             if (fluid) {
+                                if (state.immersive) fluid.setEnabled(false);
                 fluid.setHidden(document.hidden === true);
                 fluid.setRingDocked(!state.panelOpen);
                 syncSolid();
@@ -478,6 +483,7 @@
             cleanups.push(() => capRo.disconnect());
         }
         const measureProgressRange = () => {
+                        if (state.immersive) return { a: 0, b: 1, valid: true };
             const cap = el.cap.getBoundingClientRect();
             const txt = capTxt?.getBoundingClientRect();
             const slots = capSlots?.getBoundingClientRect();
@@ -1036,8 +1042,23 @@
             flashVolume();
         }, { passive: false });
 
+                function setImmersive(on) {
+            if (Boolean(state.immersive) === on) return;
+            state.immersive = on;
+            if (on && state.panelOpen) closePanel();
+            document.body.classList.toggle('music-stage-immersive', on);
+            document.body.style.setProperty('--music-dock-safe-bottom', `${on ? 48 : SAFE_BOTTOM_PX}px`);
+            md.immersive.setAttribute('aria-pressed', String(on));
+            md.immersive.title = on ? '退出沉浸模式' : '进入沉浸模式';
+            cachedRange = null;
+            fluid?.setEnabled(!on);
+            renderProgress();
+        }
+        listen(md.immersive, 'click', () => setImmersive(stageActive() && !state.immersive));
         const renderStage = (skipGlow = false) => {
             const inStage = stageActive();
+                        md.immersive.hidden = !inStage;
+            if (!inStage) setImmersive(false);
             host.classList.toggle('md-in-stage', inStage);
             if (!inStage) state.scenesOpen = false;
             el.stageSlot.classList.toggle('md-on', inStage);
@@ -1410,6 +1431,13 @@
                 const light = target.dataset.i === '0';
                 app.applyTheme?.(light ? 'light' : 'dark');
                 app.stageHost?.updateTheme?.();
+                renderBody();
+                return;
+            }
+            const skinSeg = target.closest('.md-seg[data-act="skin"]');
+            if (skinSeg && target.matches('button[data-i]')) {
+                const picked = global.MusicPrismSkin?.SKINS?.[Number(target.dataset.i)];
+                if (picked) global.MusicPrismSkin.setSkin(picked.value);
                 renderBody();
                 return;
             }
@@ -2174,6 +2202,8 @@
                 return;
             }
             if (mod) return;
+            // 抽屉拖柄（role=separator）自己用方向键改宽，不能被这里当成快退或切歌
+            if ((key === 'ArrowLeft' || key === 'ArrowRight') && t?.closest?.('[role="separator"]')) return;
             if (event.shiftKey && (key === 'ArrowLeft' || key === 'ArrowRight')) {
                 take();
                 if (event.repeat) return;
@@ -2283,8 +2313,9 @@
                 syncFluid();
             }));
         }
-        // 主题列表是异步读进来的，读完或换了主题，舞台宿主会发这个事件：重取一次播放条的颜色
+        // 主题列表是异步读进来的，读完或换了主题/皮肤，重取一次播放条的颜色
         listen(global, 'music-theme-change', () => { if (!state.destroyed) syncFluid(); });
+        listen(global, 'music-skin-change', () => { if (!state.destroyed) syncFluid(); });
         // 启动首帧再读取真实胶囊位置，避免 DOMContentLoaded 里强制同步排版。
         bootRaf = requestAnimationFrame(() => { bootRaf = 0; if (!state.destroyed) { cachedRange = null; layoutFluid(); } });
         // 预热抽屉：窗口空下来以后，在藏着的抽屉里把当前页签画一遍。第一次打开时样式规则和排版都已经算过一回，
@@ -2351,7 +2382,7 @@
                 fluid = null;
                 observers.forEach((observer) => observer.disconnect());
                 cleanups.splice(0).forEach((fn) => fn());
-                document.body.classList.remove('music-dock-on');
+                                document.body.classList.remove('music-dock-on', 'music-stage-immersive');
                 delete app.openMusicControls;
                 document.body.style.removeProperty('--music-dock-safe-bottom');
                 global.removeEventListener('beforeunload', api.destroy);

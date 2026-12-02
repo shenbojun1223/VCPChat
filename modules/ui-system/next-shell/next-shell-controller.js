@@ -874,6 +874,10 @@
                     launchpadController.setActive(mounted && viewId === 'launchpad');
                 }
                 syncEmbeddedActivation();
+                if (mounted && viewId === 'home') {
+                    const messageInput = document.getElementById('messageInput');
+                    if (messageInput) window.uiHelperFunctions?.autoResizeTextarea?.(messageInput);
+                }
             },
             onCloseRequested: closeView,
             suppressedClicks: suppressedTabClicks,

@@ -185,6 +185,33 @@ async function readAttachmentFrames(electronAPI, attachment, data) {
     }
 }
 
+// The draft optimizer gets readable content, not the paths or tool hints used by chat Agents.
+export async function buildDraftAttachmentParts(attachments, electronAPI, signal) {
+    const parts = [];
+    for (const attachment of attachments) {
+        signal.throwIfAborted();
+        const data = getAttachmentData(attachment);
+        const type = getAttachmentType(attachment, data);
+        if (/^(audio|video)\//.test(type)) continue;
+        const text = (await refreshLiveReferenceText(electronAPI, attachment, data)) ?? data.extractedText;
+        signal.throwIfAborted();
+        const payload = await readAttachmentFrames(electronAPI, attachment, data);
+        signal.throwIfAborted();
+        const frames = payload?.type.startsWith('image/') ? payload.frames : [];
+        const name = data.name || attachment.originalName || attachment.file?.name || '未知文件';
+        parts.push({ type: 'text', text: JSON.stringify({
+            attachment: name,
+            ...(typeof text === 'string' && text ? { text } : {}),
+            ...(frames.length ? { images: frames.length } : {}),
+            ...(!text && !frames.length ? { status: '无可读取内容' } : {}),
+        }) });
+        for (const frame of frames) {
+            parts.push({ type: 'image_url', image_url: { url: `data:${payload.type};base64,${frame}` } });
+        }
+    }
+    return parts;
+}
+
 async function buildDefaultMessageContent({ message, electronAPI, includeAttachmentFrames = true }) {
     const originalParts = normalizeContentParts(message?.content);
     let text = stripHiddenToolResults(originalParts.filter(part => part?.type === 'text').map(part => normalizeText(part.text)).join('\n'));
@@ -350,7 +377,7 @@ async function assembleRequestMessages({
     const retainedHistory = selectAgentContextHistory(effectiveContextHistory(history), agentConfig);
     const hasTemporaryPrompt = Boolean(temporaryPrompt?.trim());
     if (hasTemporaryPrompt) currentUserMessage = { role: 'user', content: temporaryPrompt };
-    const outboundHistory = retainedHistory.flatMap(expandHostedHistoryMessage);
+    const outboundHistory = retainedHistory.flatMap(message => expandHostedHistoryMessage(message));
     const effectiveHistory = hasTemporaryPrompt ? [...outboundHistory, currentUserMessage] : outboundHistory;
         let snapshot = conversationSnapshot;
         if (snapshot === undefined && typeof electronAPI.resolveConversationContext === 'function') {
@@ -434,14 +461,23 @@ async function assembleRequestMessages({
         }
 
         const messagesForVCP = applyContextRules(messages, rules, engine);
-        return { messagesForVCP, conversationSnapshot: snapshot, retainedHistory };
+        const fcRule = snapshot?.rules?.find?.(rule => rule?.runtimeSwitch === true &&
+            rule.id === 'builtin_hosted_native_fc' && rule.source === 'official' && rule.enabled === true);
+        const hostedNativeFc = fcRule ? (fcRule.functionDescription || true) : false;
+        return { messagesForVCP, conversationSnapshot: snapshot, retainedHistory, hostedNativeFc };
+}
+
+function joinAgentTopicHistoryPath(agentDataPath, topicId) {
+    const base = String(agentDataPath || '').replace(/[\\/]+$/, '');
+    const sep = base.includes('\\') && !base.includes('/') ? '\\' : '/';
+    return `${base}${sep}topics${sep}${topicId}${sep}history.json`;
 }
 
 function buildConversationSystemPrefix(agentConfig, topicId) {
     if (!agentConfig.systemPrompt) return '';
     const lines = [];
     if (agentConfig.agentDataPath && topicId) {
-        lines.push(`当前聊天记录文件路径: ${agentConfig.agentDataPath}\\topics\\${topicId}\\history.json`);
+        lines.push(`当前聊天记录文件路径: ${joinAgentTopicHistoryPath(agentConfig.agentDataPath, topicId)}`);
     }
     const topic = agentConfig.topics?.find(item => item.id === topicId);
     if (topic?.createdAt) {
@@ -475,6 +511,7 @@ export {
     buildModelConfig,
     assembleRequestMessages,
     buildConversationSystemPrefix,
+    joinAgentTopicHistoryPath,
     normalizeContentParts,
     updateFirstTextPart,
 };

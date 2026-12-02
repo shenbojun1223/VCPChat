@@ -192,7 +192,18 @@ function ensureTypedSettingsService() {
         // external change creates a self-conflict and blocks modal close.
         const isOwnCommit = event.detail?.source === 'settings-save';
         if (!isReload && !isOwnCommit && form?.dataset.vcpSettingsDirty === 'true') {
-            typedSettingsConflict = { external: event.detail?.settings, revision: incomingRevision };
+            const incoming = event.detail?.settings;
+            if (incoming && typeof incoming === 'object') {
+                const externalChanges = changedPaths(typedSettingsBase, incoming);
+                const pendingOps = [...typedFieldStates].flatMap(s => (!s.disposed && s.pendingPatch) ? patchToPathOps(s.pendingPatch) : []);
+                const overlaps = pendingOps.length === 0 || pendingOps.some(op => externalChanges.some(p => pathsOverlap(op.path, p)));
+                if (!overlaps) {
+                    typedSettingsBase = Object.freeze({ ...incoming });
+                    getSaveCoordinator(form)?.setDurableBase?.(typedSettingsBase, typedSettingsRevision);
+                    return;
+                }
+            }
+            typedSettingsConflict = { external: incoming, revision: incomingRevision };
             form.dataset.vcpSettingsConflict = 'true';
             getSaveCoordinator(form)?.recordCommit?.({ status: 'conflict', code: 'SETTINGS_CONFLICT', currentRevision: incomingRevision }, {}, []);
             window.dispatchEvent(new CustomEvent('settings-conflict', { detail: typedSettingsConflict }));
@@ -220,8 +231,18 @@ function ensureTypedSettingsService() {
         const revision = payload?.revision;
         if (revision !== undefined) typedSettingsRevision = revision;
         if (typedSettingsSaveGeneration > 0 && document.getElementById('globalSettingsForm')?.dataset.vcpSettingsDirty === 'true') {
-            typedSettingsConflict = { external: settings, revision };
             const form = document.getElementById('globalSettingsForm');
+            if (settings && typeof settings === 'object') {
+                const externalChanges = changedPaths(typedSettingsBase, settings);
+                const pendingOps = [...typedFieldStates].flatMap(s => (!s.disposed && s.pendingPatch) ? patchToPathOps(s.pendingPatch) : []);
+                const overlaps = pendingOps.length === 0 || pendingOps.some(op => externalChanges.some(p => pathsOverlap(op.path, p)));
+                if (!overlaps) {
+                    typedSettingsBase = Object.freeze({ ...settings });
+                    getSaveCoordinator(form)?.setDurableBase?.(typedSettingsBase, typedSettingsRevision);
+                    return;
+                }
+            }
+            typedSettingsConflict = { external: settings, revision };
             form?.setAttribute('data-vcp-settings-conflict', 'true');
             getSaveCoordinator(form)?.recordCommit?.({ status: 'conflict', code: 'SETTINGS_CONFLICT', currentRevision: revision }, {}, []);
             window.dispatchEvent(new CustomEvent('settings-conflict', { detail: typedSettingsConflict }));
@@ -746,6 +767,10 @@ const TYPED_FIELD_DEFINITIONS = Object.freeze({
     // canonical text value can already use the single typed save owner.
     topicSummaryModel: { path: 'topicSummaryModel', kind: 'string' },
     mermaidRepairModel: { path: 'mermaidRepairModel', kind: 'string', trimValue: true },
+    enableInputOptimization: { path: 'enableInputOptimization', kind: 'boolean' },
+    inputOptimizationModel: { path: 'inputOptimizationModel', kind: 'string', trimValue: true },
+    musicLyricsTranslateModel: { path: 'musicLyricsTranslateModel', kind: 'string', trimValue: true },
+    desktopWidgetModel: { path: 'desktopWidgetModel', kind: 'string', trimValue: true },
     enableContextCompaction: { path: 'enableContextCompaction', kind: 'boolean' },
     contextCompactionModel: { path: 'contextCompactionModel', kind: 'string', trimValue: true },
     contextCompactionFallbackModel: { path: 'contextCompactionFallbackModel', kind: 'string', trimValue: true },
@@ -755,6 +780,7 @@ const TYPED_FIELD_DEFINITIONS = Object.freeze({
     voiceInputMode: { path: 'voiceInputMode', kind: 'string', fallback: 'windows_voice_typing' },
     localSttLanguage: { path: 'localSttLanguage', kind: 'string', fallback: 'auto' },
     voiceInputShortcut: { path: 'voiceInputShortcut', kind: 'string', fallback: 'F7', trimValue: true },
+    gpuPreference: { path: 'gpuPreference', kind: 'string', fallback: 'auto' },
     streamAnimationPreset: { path: 'streamAnimationPreset', kind: 'string', fallback: 'slide-left' },
     streamAnimationDurationMs: { path: 'streamAnimationDurationMs', kind: 'number', fallback: 500 },
     streamAnimationCustomCss: { path: 'streamAnimationCustomCss', kind: 'string' },
@@ -840,6 +866,7 @@ function mountTypedFieldOwner(root, form) {
         set('userNameTextColor', settings.userNameTextColor || '#ffffff');
         set('userNameTextColorText', fieldRestore('userNameTextColorText', settings) ?? '');
         set('continueWritingPrompt', settings.continueWritingPrompt);
+        check('enableInputOptimization', settings.enableInputOptimization !== false);
         check('enableContextCompaction', settings.enableContextCompaction === true);
         set('contextCompactionModel', settings.contextCompactionModel ?? '');
         set('contextCompactionFallbackModel', settings.contextCompactionFallbackModel ?? '');
@@ -860,6 +887,9 @@ function mountTypedFieldOwner(root, form) {
         set('voiceInputMode', settings.voiceInputMode || 'windows_voice_typing');
         set('localSttLanguage', settings.localSttLanguage || 'auto');
         set('voiceInputShortcut', fieldRestore('voiceInputShortcut', settings) ?? '');
+        set('musicLyricsTranslateModel', settings.musicLyricsTranslateModel ?? '');
+        set('desktopWidgetModel', settings.desktopWidgetModel ?? '');
+        set('gpuPreference', ['auto', 'high-performance', 'low-power'].includes(settings.gpuPreference) ? settings.gpuPreference : 'auto');
         set('streamAnimationPreset', settings.streamAnimationPreset || 'slide-left');
         set('streamAnimationDurationMs', settings.streamAnimationDurationMs ?? 500);
         set('streamAnimationDurationValue', `${settings.streamAnimationDurationMs ?? 500}ms`);

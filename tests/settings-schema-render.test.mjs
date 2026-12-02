@@ -143,6 +143,7 @@ test('server-connection：卡片结构与动态容器锚点', () => {
     assert.equal(form.querySelector('#vcpServerUrl').getAttribute('type'), 'url');
     assert.ok(form.querySelector('#vcpServerUrl').required);
     assert.equal(form.querySelector('#vcpApiKey').getAttribute('type'), 'password');
+    assert.equal(form.querySelector('#vcpToolKey').getAttribute('type'), 'password');
     assert.equal(form.querySelector('#addNetworkPathBtn').getAttribute('data-vcp-style'), '6');
     assert.ok(form.querySelector('#addNetworkPathBtn').classList.contains('vcp-settings-card-add-row'));
 });
@@ -299,7 +300,9 @@ test('advanced-features：依赖行、分隔线与模型复合控件', () => {
         'enableAiMessageButtons', 'enableContextSanitizer', 'contextSanitizerDepthContainer',
         'contextSanitizerDepth', 'agentMusicControl', 'topicSummaryModelContainer', 'topicSummaryModel',
         'openTopicSummaryModelSelectBtn', 'refreshTopicSummaryModelsBtn', 'mermaidRepairModelContainer',
-        'mermaidRepairModel', 'openMermaidRepairModelSelectBtn', 'refreshMermaidRepairModelsBtn']) {
+        'mermaidRepairModel', 'openMermaidRepairModelSelectBtn', 'refreshMermaidRepairModelsBtn',
+        'musicLyricsTranslateModelContainer', 'musicLyricsTranslateModel', 'openMusicLyricsTranslateModelSelectBtn', 'refreshMusicLyricsTranslateModelsBtn',
+        'desktopWidgetModelContainer', 'desktopWidgetModel', 'openDesktopWidgetModelSelectBtn', 'refreshDesktopWidgetModelsBtn']) {
         assert.ok(form.querySelector(`#${id}`), `missing #${id}`);
     }
     // 净化深度行：依赖子句 + 历史样式

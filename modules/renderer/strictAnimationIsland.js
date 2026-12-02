@@ -1,4 +1,5 @@
 import { tokenizeVcpDocument } from './vcpDocumentScanner.js';
+import { readDivIslandTagLiteral } from './divIslandTagLiteral.js';
 
 // Execution eligibility, not an HTML sanitizer or a security sandbox.
 // Deliberately exclude optional-end-tag/table/form/foreign integration rules.
@@ -29,9 +30,26 @@ function scanIsland(source, start) {
     const stack = [];
     let cursor = start;
     let hasScript = false;
+    let hasStyle = false;
+    let literalFloor = start;
+    let hasTagExample = false;
+    const features = /[<`]/g;
     while (cursor < source.length && cursor - start <= MAX_CHARS) {
-        const next = source.indexOf('<', cursor);
+        features.lastIndex = cursor;
+        const next = stack.length && !stack.includes('svg')
+            ? (features.exec(source)?.index ?? -1) : source.indexOf('<', cursor);
         if (next < 0 || next - start > MAX_CHARS) return null;
+        if (source[next] === '`') {
+            const literal = next >= literalFloor ? readDivIslandTagLiteral(source, next) : null;
+            if (literal?.ordinary) {
+                literalFloor = literal.end;
+                cursor = next + 1;
+            } else {
+                hasTagExample ||= Boolean(literal);
+                cursor = literal?.end ?? next + 1;
+            }
+            continue;
+        }
         if (source.startsWith('<!--', next)) {
             const end = source.indexOf('-->', next + 4);
             if (end < 0) return null;
@@ -49,7 +67,7 @@ function scanIsland(source, start) {
             if (!/^<\/[a-z][a-z0-9:-]*\s*>$/i.test(tag.raw)
                 || stack.at(-1) !== tag.name) return null;
             stack.pop();
-            if (!stack.length) return { start, end: cursor, hasScript };
+            if (!stack.length) return { start, end: cursor, hasScript, hasStyle, hasTagExample };
             continue;
         }
         if (VOID.has(tag.name)) continue;
@@ -65,6 +83,7 @@ function scanIsland(source, start) {
             const end = close.exec(source);
             if (!end) return null;
             if (tag.name === 'script') hasScript = true;
+            else hasStyle = true;
             cursor = close.lastIndex;
             stack.pop();
         }
@@ -78,13 +97,15 @@ function scanIsland(source, start) {
  * scripts. Incomplete/ambiguous input has no execution side effects. Browser
  * auto-closing is never evidence of source closure.
  */
-export function collectStrictAnimationIslands(source) {
-    if (typeof source !== 'string' || !/<script\b/i.test(source)) return [];
+export function collectStrictAnimationIslands(source, { includeStyleOnly = false } = {}) {
+    if (typeof source !== 'string' || !(includeStyleOnly ? /<(?:script|style)\b/i : /<script\b/i).test(source)) return [];
     // These legacy domains have differing display rules. Fail conservatively
     // rather than promoting their payloads into executable islands.
     if (/<<<\[|<<<DailyNote|\[本轮工具调用摘要:|[「{]始(?:ESCAPE)?[」}]/i.test(source)) return [];
     const regions = tokenizeVcpDocument(source, { mode: 'stream' });
     const result = [];
+    const fences = regions.filter(region => region.kind === 'code-fence');
+    let fenceIndex = 0;
     let consumed = 0;
     const outer = [];
     for (const region of regions) {
@@ -98,7 +119,10 @@ export function collectStrictAnimationIslands(source) {
             // Never recover a nested child of an ambiguous outer island.
             if (!island) break;
             consumed = island.end;
-            if (island.hasScript) result.push(island);
+            while (fences[fenceIndex]?.end <= island.start) fenceIndex++;
+            if ((island.hasScript || includeStyleOnly && island.hasStyle) && !(island.hasTagExample && fences[fenceIndex]?.start < island.end)) {
+                result.push({ start: island.start, end: island.end, hasScript: island.hasScript });
+            }
             continue;
         }
         if (tag.closing) {

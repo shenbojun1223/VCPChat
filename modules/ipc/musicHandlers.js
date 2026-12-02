@@ -102,6 +102,14 @@ const lyricsTranslator = typeof createLyricsTranslator !== 'function'
     ? { translate: async () => ({ status: 'unavailable', message: '歌词翻译模块没有加载' }) }
     : createLyricsTranslator({
         getSettings: async () => (settingsManager ? settingsManager.readSettings() : {}),
+        getTranslatorSettings: async () => {
+            if (!LYRIC_DIR) return null;
+            const translatorFile = path.join(path.dirname(LYRIC_DIR), 'translatorsetting.json');
+            try {
+                if (await fs.pathExists(translatorFile)) return await fs.readJson(translatorFile);
+            } catch { /* ignore */ }
+            return null;
+        },
         getCacheDir: () => (LYRIC_DIR ? path.join(LYRIC_DIR, 'translations') : null)
     });
 let musicCapsuleState = { open: false, title: '', trackKey: '', playing: false };
@@ -636,6 +644,8 @@ const supportedStageModes = new Set([
     'signal',
     'groupchat',
     'impression',
+    'mv',
+    'poster',
     'starborn'
 ]);
 
@@ -1201,7 +1211,10 @@ function initialize(options) {
 
         // 歌词（本地读取、抓词、候选）的 IPC 在 musicLyricsHandlers.js
         if (typeof registerMusicLyricsHandlers === 'function') {
-            registerMusicLyricsHandlers({ ipcMain, lyricFetcher, getLyricDir: () => LYRIC_DIR });
+            registerMusicLyricsHandlers({
+                ipcMain, lyricFetcher, getLyricDir: () => LYRIC_DIR,
+                credentialsForTrack: webdavManager.credentialsForTrack
+            });
         }
 
         // WebDAV 的 IPC 在 musicWebdavHandlers.js

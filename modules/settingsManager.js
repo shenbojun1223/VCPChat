@@ -1212,7 +1212,28 @@ const settingsManager = (() => {
                         handleOpenModelSelect(document.getElementById('mermaidRepairModel'));
                         return;
                     }
-                    const refreshRowBtn = ev.target?.closest?.('#refreshTopicSummaryModelsBtn, #refreshMermaidRepairModelsBtn');
+                    const optimizeBtn = ev.target?.closest?.('#openInputOptimizationModelSelectBtn');
+                    if (optimizeBtn && optimizeBtn.dataset.vcpTypedInputOptimizationModelPicker !== 'true') {
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                        handleOpenModelSelect(document.getElementById('inputOptimizationModel'));
+                        return;
+                    }
+                    const lyricsModelBtn = ev.target?.closest?.('#openMusicLyricsTranslateModelSelectBtn');
+                    if (lyricsModelBtn && lyricsModelBtn.dataset.vcpTypedMusicLyricsTranslateModelPicker !== 'true') {
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                        handleOpenModelSelect(document.getElementById('musicLyricsTranslateModel'));
+                        return;
+                    }
+                    const desktopWidgetModelBtn = ev.target?.closest?.('#openDesktopWidgetModelSelectBtn');
+                    if (desktopWidgetModelBtn && desktopWidgetModelBtn.dataset.vcpTypedDesktopWidgetModelPicker !== 'true') {
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                        handleOpenModelSelect(document.getElementById('desktopWidgetModel'));
+                        return;
+                    }
+                    const refreshRowBtn = ev.target?.closest?.('#refreshTopicSummaryModelsBtn, #refreshMermaidRepairModelsBtn, #refreshInputOptimizationModelsBtn, #refreshMusicLyricsTranslateModelsBtn, #refreshDesktopWidgetModelsBtn');
                     if (refreshRowBtn && refreshRowBtn.dataset.vcpModelRefreshBound !== 'true') {
                         ev.preventDefault();
                         ev.stopPropagation();

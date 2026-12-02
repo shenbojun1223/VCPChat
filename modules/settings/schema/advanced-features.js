@@ -159,4 +159,42 @@ export const advancedFeaturesSection = section('advanced-features', '高级功�
     custom('mermaidRepairModelContainer', buildMermaidRepairModelRow, ['mermaidRepairModel'], {
         saveMap: { mermaidRepairModel: { trim: true } },
     }),
+    switchField('enableInputOptimization', {
+        label: '开启输入优化',
+        hint: '关闭后隐藏输入栏的魔法棒，保留已选模型。',
+        checked: true,
+    }),
+    custom('inputOptimizationModelContainer', doc => buildModelPickerRow(doc, {
+        rowId: 'inputOptimizationModelContainer',
+        inputId: 'inputOptimizationModel',
+        buttonId: 'openInputOptimizationModelSelectBtn',
+        refreshButtonId: 'refreshInputOptimizationModelsBtn',
+        labelText: '输入优化模型',
+        placeholder: '未选择（关闭输入优化）',
+        hintText: '点击输入栏魔法棒时，将草稿和已挂载的文档、图片交给选定模型；仅改写草稿，不发送消息。含图请选视觉模型。',
+    }), ['inputOptimizationModel'], {
+        saveMap: { inputOptimizationModel: { trim: true } },
+    }),
+    custom('musicLyricsTranslateModelContainer', doc => buildModelPickerRow(doc, {
+        rowId: 'musicLyricsTranslateModelContainer',
+        inputId: 'musicLyricsTranslateModel',
+        buttonId: 'openMusicLyricsTranslateModelSelectBtn',
+        refreshButtonId: 'refreshMusicLyricsTranslateModelsBtn',
+        labelText: '外语歌词翻译模型',
+        placeholder: '未选择（默认回退翻译模块）',
+        hintText: 'VMusic 遇到无译文外语歌曲时调用；留空则自动继承「翻译模块 · 均衡模型」，仍为空时回退「话题总结模型」。',
+    }), ['musicLyricsTranslateModel'], {
+        saveMap: { musicLyricsTranslateModel: { trim: true } },
+    }),
+    custom('desktopWidgetModelContainer', doc => buildModelPickerRow(doc, {
+        rowId: 'desktopWidgetModelContainer',
+        inputId: 'desktopWidgetModel',
+        buttonId: 'openDesktopWidgetModelSelectBtn',
+        refreshButtonId: 'refreshDesktopWidgetModelsBtn',
+        labelText: 'V桌面挂件默认模型',
+        placeholder: '未选择（与 V桌面同步）',
+        hintText: '供 V桌面 AI 小组件调用 vcpAPI.post 未显式传入 model 时使用；与 V桌面内部设置实时双向同源。',
+    }), ['desktopWidgetModel'], {
+        saveMap: { desktopWidgetModel: { trim: true } },
+    }),
 ]);

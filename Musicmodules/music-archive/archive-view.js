@@ -1004,6 +1004,7 @@
             if (!list) return;
             refs.hud.classList.toggle('list-open', open);
             list.el.hidden = !open;
+            if (!open) list.cancelSemanticSearch();
             refs.listBtn?.setAttribute('aria-pressed', String(open));
             if (persist) { listPref = open ? '1' : '0'; try { localStorage.setItem(LIST_KEY, listPref); } catch (e) { /* 只是记住 */ } }
             if (open) { list.render(); syncList(); }
@@ -1184,7 +1185,7 @@
         const renderAllowed = () => {
             if (!isShown() || state.destroyed || document.hidden || state.layout !== 'array' || layoutJob) return false;
             const body = document.body.classList;
-            if (body.contains('music-intro-playing')) return false;
+            if (body.contains('music-intro-playing') || body.contains('music-prism-home-on')) return false;
             if (!body.contains('music-stage-active')) return true;
             if (body.contains('mi-stage-hold-enter')) { enteringHeld = true; return false; }
             return !enteringHeld && body.contains('music-stage-entering') && performance.now() - enteringSince < 1100;
@@ -1205,6 +1206,7 @@
             const initialTheme = on && (!state.scene || sceneQuality !== quality()) ? readTheme() : null;
             root.hidden = !on;
             app.isArchiveActive = on;
+            if (!on) list?.cancelSemanticSearch();
             // 标题栏的视图菜单：经典列表里显示「经典列表」，首页里显示当前布局
             const sel = refs.layouts?.querySelector('.archive-layout-select');
             if (sel) { const want = on ? state.layout : 'classic'; if (sel.value !== want) sel.value = want; }
@@ -1301,6 +1303,8 @@
         let sceneQuality = null;
         const ensureScene = (prefetchedTheme = null) => {
             if (state.scene && sceneQuality === quality()) return false;
+            // 晶簇皮肤盖住首页时不建 3D 场景：它画不出来，却要在首屏编一串着色器；皮肤关掉时由 bodyObserver 补建
+            if (!state.scene && document.body.classList.contains('music-skin-prism')) return false;
             const prev = state.scene;
             const keepTarget = prev ? prev.target : { lane: state.lane, row: state.row };
             if (prev) prev.dispose();
@@ -2154,6 +2158,7 @@
         let lastLayoutKey = layoutBodyKey();
         const bodyObserver = new MutationObserver(() => {
             const cls = document.body.className;
+            const cl0 = document.body.classList;
             const nextLayoutKey = layoutBodyKey();
             const layoutChanged = nextLayoutKey !== lastLayoutKey;
             lastLayoutKey = nextLayoutKey;
@@ -2175,6 +2180,7 @@
                 }
             }
             if (enteringChanged) syncEntering();
+            if (!state.scene && isShown() && !cl0.contains('music-skin-prism') && !ensureScene()) resize();
             if (stageChanged) savePlace();
             if (stageChanged && !cls.includes('music-stage-active') && isShown()) {
                 // 从播放页回来：旧界面的背景声纹不要重新起来
@@ -2516,6 +2522,7 @@
         }
         layoutSelect?.addEventListener('change', () => {
             const value = layoutSelect.value;
+            if (value === 'prism') return;
             if (value === 'classic') { setMode('classic'); return; }
             // 在经典列表里选了某个首页布局：先回首页再换布局（直接换，不走纸面过场）
             if (state.mode === 'classic') { setMode('archive'); applyLayout(value, true); return; }

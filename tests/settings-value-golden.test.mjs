@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
 import { schemaSurfaceSections } from '../modules/settings/schema-surface.js';
 import { renderSchemaSection } from '../modules/settings/render/field-renderer.js';
-import { collectSettings, clampBubbleWidthPercent } from '../modules/settings/value-semantics.js';
+import { applySettings, collectSettings, clampBubbleWidthPercent } from '../modules/settings/value-semantics.js';
 
 // —— 黄金参照：旧保存链载荷构造（逐行转写，勿"顺手修正"任何怪癖） —//
 function legacyCollect({ doc, currentSettings, settingsManager, getAppearance, normalizeChatPresentationMode }) {
@@ -64,7 +64,7 @@ function legacyCollect({ doc, currentSettings, settingsManager, getAppearance, n
         userAvatarBorderColor: getElementById('userAvatarBorderColor')?.value || '#3d5a80',
         userNameTextColor: getElementById('userNameTextColor')?.value || '#ffffff',
         userUseThemeColorsInChat: getElementById('userUseThemeColorsInChat')?.checked || false,
-        continueWritingPrompt: getElementById('continueWritingPrompt').value.trim() || '请继续',
+        continueWritingPrompt: getElementById('continueWritingPrompt').value.trim() || '[系统提示:] 请继续。若当前已无值得继续推进的任务或话题，请输出 [[Flowlock::Stop]] 关闭心流锁心跳。',
         flowlockContinueDelay: parseInt(getElementById('flowlockContinueDelay').value, 10) || 5,
         enableMiddleClickQuickAction: getElementById('enableMiddleClickQuickAction').checked,
         middleClickQuickAction: getElementById('middleClickQuickAction').value,
@@ -73,6 +73,8 @@ function legacyCollect({ doc, currentSettings, settingsManager, getAppearance, n
         enableRegenerateConfirmation: getElementById('enableRegenerateConfirmation').checked,
         vcpServerUrl: settingsManager.completeVcpUrl(getElementById('vcpServerUrl').value.trim()),
         vcpApiKey: getElementById('vcpApiKey').value,
+        vcpToolKey: getElementById('vcpToolKey').value.trim(),
+        vcpToolUrl: getElementById('vcpToolUrl').value.trim(),
         jevEnabled: getElementById('jevEnabled').checked,
         jevProvider: ['typesafe', 'openrouter'].includes(getElementById('jevProvider').value)
             ? getElementById('jevProvider').value
@@ -97,6 +99,7 @@ function legacyCollect({ doc, currentSettings, settingsManager, getAppearance, n
         DesktopSyncToken: getElementById('desktopSyncToken')?.value || '',
         DesktopSyncIntervalSeconds: Math.max(30, parseInt(getElementById('desktopSyncIntervalSeconds')?.value, 10) || 60),
         topicSummaryModel: getElementById('topicSummaryModel').value.trim(),
+        inputOptimizationModel: getElementById('inputOptimizationModel').value.trim(),
         networkNotesPaths: networkNotesPaths,
         sidebarWidth: currentSettings.sidebarWidth,
         notificationsSidebarWidth: currentSettings.notificationsSidebarWidth,
@@ -259,8 +262,8 @@ function pick(rng, pool) {
 function fillFormRandomly(form, rng) {
     const inputs = form.querySelectorAll('input, textarea, select');
     for (const control of inputs) {
-        // The new field is covered separately; preserve the historical seed sequence.
-        if (control.id === 'contextCompactionFallbackModel' || control.id === 'mermaidRepairModel') continue;
+        // The new fields are covered separately; preserve the historical seed sequence.
+        if (['contextCompactionFallbackModel', 'mermaidRepairModel', 'enableInputOptimization', 'inputOptimizationModel', 'musicLyricsTranslateModel', 'desktopWidgetModel', 'gpuPreference'].includes(control.id)) continue;
         const type = control.type;
         if (type === 'file' || type === 'button' || type === 'submit' || control.disabled) continue;
         if (type === 'checkbox') {
@@ -325,7 +328,8 @@ function historicalPayload(payload) {
     delete profile.toolExpansion;
     delete profile.toolBubbleMotion;
     const historical = {...payload, appearanceProfile: profile};
-    for (const key of ['mermaidRepairModel', 'enableContextCompaction', 'contextCompactionModel', 'contextCompactionFallbackModel', 'contextCompactionPrompt', 'contextCompactionSendPrompt', 'contextCompactionMainPrompt']) {
+    delete historical.gpuPreference;
+    for (const key of ['mermaidRepairModel', 'enableInputOptimization', 'musicLyricsTranslateModel', 'desktopWidgetModel', 'enableContextCompaction', 'contextCompactionModel', 'contextCompactionFallbackModel', 'contextCompactionPrompt', 'contextCompactionSendPrompt', 'contextCompactionMainPrompt']) {
         delete historical[key];
     }
     return historical;
@@ -526,4 +530,40 @@ test('图表修复模型设置默认留空并按 trim 语义独立保存', () =>
     form.querySelector('#mermaidRepairModel').value = '  gpt-4o-mini  ';
     const payload = collectSettings(schemaSurfaceSections(), { form, ...makeScope(baseCurrentSettings()) });
     assert.equal(payload.mermaidRepairModel, 'gpt-4o-mini');
+});
+
+test('三态 GPU 调度策略选择行支持 auto / high-performance / low-power 回填与白名单归一化', () => {
+    const sections = schemaSurfaceSections().filter(section => section.key === 'render-settings');
+    const control = form.querySelector('#gpuPreference');
+    assert.ok(control, 'render-settings 应渲染 #gpuPreference 三态选择控件');
+    assert.deepEqual([...control.options].map(opt => opt.value), ['auto', 'high-performance', 'low-power']);
+    const saved = currentSettings => collectSettings(sections, { form, currentSettings }).gpuPreference;
+
+    assert.equal(control.value, 'auto');
+    assert.equal(saved({}), 'auto');
+
+    for (const mode of ['high-performance', 'low-power', 'auto']) {
+        applySettings(sections, form, { gpuPreference: mode });
+        assert.equal(control.value, mode);
+        assert.equal(saved({}), mode);
+    }
+
+    control.value = 'invalid-mode';
+    assert.equal(saved({}), 'auto');
+});
+
+test('外语歌词翻译模型与 V桌面挂件默认模型默认留空并按 trim 语义独立保存', () => {
+    form.querySelector('#musicLyricsTranslateModel').value = '  gemini-3.1-pro  ';
+    form.querySelector('#desktopWidgetModel').value = '  gemini-2.5-flash  ';
+    const payload = collectSettings(schemaSurfaceSections(), { form, ...makeScope(baseCurrentSettings()) });
+    assert.equal(payload.musicLyricsTranslateModel, 'gemini-3.1-pro');
+    assert.equal(payload.desktopWidgetModel, 'gemini-2.5-flash');
+});
+
+test('输入优化开关关闭时仍独立保存已选模型', () => {
+    form.querySelector('#enableInputOptimization').checked = false;
+    form.querySelector('#inputOptimizationModel').value = '  polish-model  ';
+    const payload = collectSettings(schemaSurfaceSections(), { form, ...makeScope(baseCurrentSettings()) });
+    assert.equal(payload.enableInputOptimization, false);
+    assert.equal(payload.inputOptimizationModel, 'polish-model');
 });

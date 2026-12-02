@@ -34,6 +34,9 @@ import {
     mountTypedGroupModelPicker,
     mountTypedTopicSummaryModelPicker,
     mountTypedMermaidRepairModelPicker,
+    mountTypedInputOptimizationModelPicker,
+    mountTypedMusicLyricsTranslateModelPicker,
+    mountTypedDesktopWidgetModelPicker,
     cleanupDisconnectedAgentModelPickers,
     releaseAllAgentModelPickers,
 } from './settings/agent-model-picker.js';
@@ -324,6 +327,9 @@ function enhanceGlobalSettings(root, form) {
                 mountGlobalSteppers(form, api(), scope());
                 mountTypedTopicSummaryModelPicker(form);
                 mountTypedMermaidRepairModelPicker(form);
+                mountTypedInputOptimizationModelPicker(form);
+                mountTypedMusicLyricsTranslateModelPicker(form);
+                mountTypedDesktopWidgetModelPicker(form);
             },
         },
         { name: 'forum-field-owner', run: () => mountTypedForumFieldOwner(root, form) },

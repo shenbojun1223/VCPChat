@@ -291,7 +291,7 @@ function releaseLazyTools(root, incomingHtml = '') {
 
 // Cache inert HTML templates + lazy tool descriptors, never DOM / postprocessing /
 // message objects. Runtime registrations are regenerated on every cache hit.
-const RENDER_PIPELINE_VERSION = '2026-11-15-parse-registration-v3';
+const RENDER_PIPELINE_VERSION = '2026-11-29-inline-dollar-v4';
 const RENDER_HTML_CACHE_MAX_BYTES = 20 * 1024 * 1024;
 const RENDER_HTML_CACHE_MAX_ENTRIES = 500;
 const RENDER_HTML_CACHE_MAX_SINGLE_BYTES = 1024 * 1024;
@@ -2129,7 +2129,7 @@ function evictMessageContent(item) {
 }
 async function restoreMessageContent(item, isValid) {
     const content = item.querySelector('.md-content');
-    const root = item.closest('[data-vcp-projectforge-root]');
+    const root = item.closest('[data-vcp-projectforge-root]') || mainRendererReferences.chatMessagesDiv;
     const session = getActiveRenderSessionId(root);
     const revision = content._vcpRenderRevision;
     const model = mainRendererReferences.currentChatHistoryRef.get().find(message => message.id === item.dataset.messageId);
@@ -2142,10 +2142,9 @@ async function restoreMessageContent(item, isValid) {
     const valid = () => isValid() && content._vcpRenderRevision === revision && isRenderSessionActive(session);
     const settings = mainRendererReferences.globalSettingsRef.get();
     const html = Array.isArray(model.assistantSegments)
-        ? renderHostedAssistantSegments(model.assistantSegments, source => {
-            const { text, role, depth } = prepare(source);
-            return renderMarkdownToHtml(text, { message: model, settings, messageRole: role, depth });
-        }, item.ownerDocument)
+        ? await renderHostedHistoryTemplate(model.assistantSegments, source => prepare(source).text, item.ownerDocument,
+            { message: model, settings, messageRole: model.role, depth: calculateDepthByTurns(model.id, mainRendererReferences.currentChatHistoryRef.get()) },
+            root, session, model, valid)
         : await (async () => {
             const { text, role, depth } = prepare(model.content);
             return renderHistoryTemplate(text, { message: model, settings, messageRole: role, depth }, root, session, model, valid);
@@ -2163,7 +2162,19 @@ async function restoreMessageContent(item, isValid) {
 }
 let templateCompiler = null;
 
-async function renderHistoryTemplate(text, renderOptions, root, session, message, isValid = () => true) {
+function renderHostedHistoryTemplate(segments, prepare, document, renderOptions, root, session, message, isValid) {
+    const prepared = segments.map(segment => {
+        if (Array.isArray(segment?.tool_calls)) return segment;
+        return { content: typeof segment?.content === 'string' && segment.content ? prepare(segment.content) : '' };
+    });
+    const sync = () => renderHostedAssistantSegments(prepared, text => renderMarkdownToHtml(text, renderOptions), document);
+    if (!prepared.some(segment => segment.content && !Array.isArray(segment.tool_calls))) return sync();
+    const text = JSON.stringify(prepared.map(segment => Array.isArray(segment.tool_calls) ? null : segment.content));
+    return renderHistoryTemplate(text, renderOptions, root, session, message, isValid, { prepared, document, sync });
+}
+
+async function renderHistoryTemplate(text, renderOptions, root, session, message, isValid = () => true, hosted = null) {
+    const renderSync = hosted?.sync || (() => renderMarkdownToHtml(text, renderOptions));
     const parser = mainRendererReferences.markedInstance;
     // Only the shared policy has an explicit cross-thread equivalence contract.
     if (!renderWorkerClient || options.contentProcessor || options.emoticonUrlFixer
@@ -2176,9 +2187,11 @@ async function renderHistoryTemplate(text, renderOptions, root, session, message
         || parser.defaults?.walkTokens || parser.defaults?.extensions
         || isContextCheckpoint(message)
         || shouldBypassRenderHtmlCache(text)) {
-        return renderMarkdownToHtml(text, renderOptions);
+        return renderSync();
     }
-    const key = buildRenderHtmlCacheKey(text, renderOptions);
+    const key = hosted
+        ? `hosted|${buildRenderHtmlCacheKey(text, renderOptions)}|${buildRenderSourceFingerprint(JSON.stringify(hosted.prepared.map(segment => segment.tool_calls ?? null)))}`
+        : buildRenderHtmlCacheKey(text, renderOptions);
     const cached = getRenderHtmlCache(key);
     if (cached) {
         renderOptions.workerCompiled = true;
@@ -2188,11 +2201,12 @@ async function renderHistoryTemplate(text, renderOptions, root, session, message
     const selectionIdentity = JSON.stringify(mainRendererReferences.currentSelectedItemRef.get());
     const wasPresent = mainRendererReferences.currentChatHistoryRef.get().some(item => item.id === message.id);
     const originalContent = JSON.stringify(message.content);
+    const originalSegments = hosted && JSON.stringify(message.assistantSegments);
     const bridge = mainRendererReferences.pretextBridge;
-    const width = root.clientWidth;
+    const width = hosted ? 0 : root.clientWidth;
     const measure = width > 0 ? bridge?.getMeasurementOptions?.('body', width) || null : null;
     const result = await renderWorkerClient.submit(root, {
-        text, settings: { enableAiMessageButtons: renderOptions.settings?.enableAiMessageButtons },
+        text, hosted: Boolean(hosted), settings: { enableAiMessageButtons: renderOptions.settings?.enableAiMessageButtons },
         role: renderOptions.messageRole,
         depth: renderOptions.depth, markdown: markdownWorkerOptions(parser),
         flowlock: Boolean(mainRendererReferences.flowlockProtocol),
@@ -2204,11 +2218,17 @@ async function renderHistoryTemplate(text, renderOptions, root, session, message
         || settingsIdentity !== JSON.stringify(mainRendererReferences.globalSettingsRef.get())
         || selectionIdentity !== JSON.stringify(mainRendererReferences.currentSelectedItemRef.get())
         || (wasPresent && !latest)
-        || (latest && JSON.stringify(latest.content) !== originalContent)) return null;
-    if (!result) return renderMarkdownToHtml(text, renderOptions);
-    const html = result.isolatedDomains
-        ? composeToolBatchHtml(result.parts, part => part, root.ownerDocument)
-        : result.parts[0] || '';
+        || (latest && (JSON.stringify(latest.content) !== originalContent
+            || (hosted && JSON.stringify(latest.assistantSegments) !== originalSegments)))) return null;
+    if (!result) return renderSync();
+    const document = hosted?.document || root.ownerDocument;
+    const compileParts = slot => slot.isolatedDomains
+        ? composeToolBatchHtml(slot.parts, part => part, document)
+        : slot.parts[0] || '';
+    const html = hosted
+        ? renderHostedAssistantSegments(hosted.prepared.map((segment, index) => result.slots[index] === null
+            ? segment : { content: compileParts(result.slots[index]) }), part => part, document)
+        : compileParts(result);
     const template = { html, tools: result.tools };
     renderOptions.workerCompiled = true;
     renderOptions.estimatedHeight = result.estimatedHeight;
@@ -2704,7 +2724,9 @@ function initializeMessageRenderer(refs) {
         interruptHandler: mainRendererReferences.interruptHandler,
         showForwardModal: mainRendererReferences.showForwardModal,
         ensureAudioContext: mainRendererReferences.ensureAudioContext,
-        updateMessageContent: updateMessageContent, // 🟢 新增：传递 updateMessageContent
+        updateMessageContent,
+        hashToolCard: hashStringFNV1a,
+        isMessageActive: messageId => streamManager.isMessageActive?.(messageId),
         extractSpeakableTextFromContentElement: extractSpeakableTextFromContentElement,
     });
 
@@ -3725,12 +3747,19 @@ async function renderMessage(message, isInitialLoad = false, appendToDom = true,
             );
         // --- 深度计算结束 ---
 
-        const renderHostedHistory = options => renderHostedAssistantSegments(hostedSegments, source => {
-            let body = processAssistantScopedHtmlContent(source, scopeId, messageItem, { observeProjectForge: false });
-            const config = currentSelectedItem?.config || currentSelectedItem;
-            if (Array.isArray(config?.stripRegexes)) body = applyFrontendRegexRules(body, config.stripRegexes, message.role, depth);
-            return renderMarkdownToHtml(body, options);
-        }, messageItem.ownerDocument);
+        const applyDisplayRules = source => {
+            const agentConfigForRegex = currentSelectedItem?.config || currentSelectedItem;
+            return Array.isArray(agentConfigForRegex?.stripRegexes)
+                ? applyFrontendRegexRules(source, agentConfigForRegex.stripRegexes, message.role, depth)
+                : source;
+        };
+        const prepareHostedSource = source => applyDisplayRules(
+            processAssistantScopedHtmlContent(source, scopeId, messageItem, { observeProjectForge: false }));
+        const renderHostedHistory = options => renderHostedAssistantSegments(
+            hostedSegments,
+            source => renderMarkdownToHtml(prepareHostedSource(source), options),
+            messageItem.ownerDocument
+        );
         const largeMessageTier = classifyMessageRenderLoad(originalTextToRender);
         if (largeMessageTier) {
             const renderFormattedContent = async () => {
@@ -3743,14 +3772,8 @@ async function renderMessage(message, isInitialLoad = false, appendToDom = true,
                     formattedText = processAssistantScopedHtmlContent(formattedText, scopeId, messageItem);
                 }
 
-                const agentConfigForRegex = currentSelectedItem?.config || currentSelectedItem;
-                if (!hostedSegments && agentConfigForRegex?.stripRegexes && Array.isArray(agentConfigForRegex.stripRegexes)) {
-                    formattedText = applyFrontendRegexRules(
-                        formattedText,
-                        agentConfigForRegex.stripRegexes,
-                        message.role,
-                        depth
-                    );
+                if (!hostedSegments) {
+                    formattedText = applyDisplayRules(formattedText);
                 }
 
                 const formattedOptions = {
@@ -3759,7 +3782,9 @@ async function renderMessage(message, isInitialLoad = false, appendToDom = true,
                     messageRole: message.role,
                     depth
                 };
-                let formattedHtml = hostedSegments ? renderHostedHistory(formattedOptions) : renderMarkdownToHtml(formattedText, formattedOptions);
+                let formattedHtml = hostedSegments
+                    ? renderHostedHistory(formattedOptions)
+                    : renderMarkdownToHtml(formattedText, formattedOptions);
                 formattedHtml = formattedHtml.replace(/viewBox="0 "/g, 'viewBox="0 0 24 24"');
 
                 await renderPostProcessedHtml(contentDiv, formattedHtml, {
@@ -3793,16 +3818,19 @@ async function renderMessage(message, isInitialLoad = false, appendToDom = true,
             // --- 应用前端正则规则 ---
             // 核心修复：将正则规则应用移出 preprocessFullContent，以避免在流式传输的块上执行
             // 这样可以确保正则表达式在完整的消息内容上运行
-            const agentConfigForRegex = currentSelectedItem?.config || currentSelectedItem;
-            if (!hostedSegments && agentConfigForRegex?.stripRegexes && Array.isArray(agentConfigForRegex.stripRegexes)) {
-                textToRender = applyFrontendRegexRules(textToRender, agentConfigForRegex.stripRegexes, message.role, depth);
-            }
+            if (!hostedSegments) textToRender = applyDisplayRules(textToRender);
             // --- 正则规则应用结束 ---
 
             const templateOptions = { message, settings: globalSettings, messageRole: message.role, depth };
-            let rawHtml = hostedSegments ? renderHostedHistory(templateOptions) : isInitialLoad && !appendToDom && !renderContext.forceSyncTemplate
-                ? await renderHistoryTemplate(textToRender, templateOptions, renderRoot, renderSessionId, message)
-                : renderMarkdownToHtml(textToRender, templateOptions);
+            const useHistoryTemplate = isInitialLoad && !appendToDom && !renderContext.forceSyncTemplate;
+            let rawHtml = hostedSegments
+                ? useHistoryTemplate
+                    ? await renderHostedHistoryTemplate(hostedSegments, prepareHostedSource, messageItem.ownerDocument,
+                        templateOptions, renderRoot, renderSessionId, message)
+                    : renderHostedHistory(templateOptions)
+                : useHistoryTemplate
+                    ? await renderHistoryTemplate(textToRender, templateOptions, renderRoot, renderSessionId, message)
+                    : renderMarkdownToHtml(textToRender, templateOptions);
             if (rawHtml === null || rendererDisposed || !isRenderSessionActive(renderSessionId)) {
                 releaseUnMountedHtml(rawHtml);
                 cleanupMessageDomResources(messageItem);
@@ -3814,34 +3842,60 @@ async function renderMessage(message, isInitialLoad = false, appendToDom = true,
                 }
                 return null;
             }
+
+            // 修复：清理 Markdown 解析器可能生成的损坏的 SVG viewBox 属性
+            // 错误 "Unexpected end of attribute" 表明 viewBox 的值不完整, 例如 "0 "
             rawHtml = rawHtml.replace(/viewBox="0 "/g, 'viewBox="0 0 24 24"');
+
+            // Synchronously set the base HTML content
             imageHandler.setContentAndProcessImages(contentDiv, rawHtml, message.id);
             contentDiv._vcpRenderRevision = 1;
             bindLazyTools(contentDiv);
+            // 工具卡片的折叠/分组/整轮折叠必须在首帧之前定好。历史加载会先显示基础 DOM
+            // 再做后处理；若等到后处理才套用，用户会先看到未折叠的原始卡片再收起。
             toolPresentation?.apply(contentDiv);
-            if (!templateOptions.workerCompiled) scheduleMessagePretextEstimate(message.id, textToRender, contentDiv);
+
+            // [Pretext集成] 延后填充文本高度缓存，避免阻塞首屏与批量历史渲染。
+            // 必须传入当前消息自己的内容节点；传聊天根会令 querySelector 始终命中
+            // 第一条 .md-content，导致所有消息争用同一个 idle handle。
+            if (hostedSegments || !templateOptions.workerCompiled) scheduleMessagePretextEstimate(message.id, textToRender, contentDiv);
             if (templateOptions.estimatedHeight > 0) contentDiv.dataset.vcpEstimatedHeight = String(templateOptions.estimatedHeight);
+
             const initialRevision = contentDiv._vcpRenderRevision;
+            // Define the post-processing logic as a function.
+            // This allows us to control WHEN it gets executed.
             let heavyProcessing = null;
             const runPostRenderProcessingOnce = async (postOptions = {}) => {
                 if (!isRenderSessionActive(renderSessionId) || !messageItem.isConnected || !contentDiv.isConnected
-                    || contentDiv._vcpRenderRevision !== initialRevision || isActiveStreamRequest
-                    || streamManager.isMessageActive?.(message.id)) return;
+                    || contentDiv._vcpRenderRevision !== initialRevision
+                    || isActiveStreamRequest || streamManager.isMessageActive?.(message.id)) {
+                    return;
+                }
+
                 return renderPostProcessedHtml(contentDiv, null, {
-                    messageId: message.id, message, settings: globalSettings, renderSessionId,
+                    messageId: message.id,
+                    message,
+                    settings: globalSettings,
+                    renderSessionId,
                     runHeavy: postOptions.runHeavy !== false,
                     includeAttachments: contentDiv.dataset.vcpAttachmentsProcessed !== 'true',
                     allowAutoMermaidRepair: renderContext.allowAutoMermaidRepair === true && message.role === 'assistant'
                 });
             };
+
             const runPostRenderProcessing = (postOptions = {}) => {
                 if (postOptions.runHeavy === false) return runPostRenderProcessingOnce(postOptions);
-                if (!heavyProcessing) heavyProcessing = runPostRenderProcessingOnce(postOptions)
-                    .finally(() => { heavyProcessing = null; });
+                // Visibility activation may race the initial batch while math yields.
+                // One content revision must never have two formula writers.
+                if (heavyProcessing) return heavyProcessing;
+                heavyProcessing = runPostRenderProcessingOnce(postOptions).finally(() => { heavyProcessing = null; });
                 return heavyProcessing;
             };
-            messageItem._vcp_activateHeavy = () => {
-                if (messageItem.dataset.vcpHeavyActivated !== 'true') return runPostRenderProcessing({ runHeavy: true });
+
+            messageItem._vcp_activateHeavy = async () => {
+                if (heavyProcessing) await heavyProcessing;
+                if (messageItem.dataset.vcpHeavyActivated === 'true') return;
+                return runPostRenderProcessing({ runHeavy: true });
             };
 
             // If we are appending directly to the DOM, schedule the processing immediately.
@@ -4469,6 +4523,7 @@ async function renderHistory(history, options = {}) {
         const renderContext = {
             depthMap: buildTurnDepthMap(history),
             root: options.root || null,
+            deferHeavy: true,
             onFirstBatchMounted: async () => {
                 if (!isRenderSessionActive(renderSessionId)) return;
                 if (lockHistoryPhase) {
@@ -4482,7 +4537,8 @@ async function renderHistory(history, options = {}) {
                         renderRoot._vcpHistoryPhase = { anchor, spacer, active: true };
                     }
                 }
-                mainRendererReferences.uiHelper.scrollToBottom();
+                // Commit the starting viewport before any first-batch hot-zone decision.
+                mainRendererReferences.uiHelper.scrollToBottom({ immediate: true });
                 await revealFirstBatch();
                 // A second frame gives the revealed base content a paint
                 // opportunity before formula compilation starts in microtasks.

@@ -15,6 +15,11 @@ const settlesWithin = (promise, ms) => new Promise(resolve => {
     const timer = setTimeout(() => resolve(false), ms);
     promise.then(() => { clearTimeout(timer); resolve(true); }, () => { clearTimeout(timer); resolve(true); });
 });
+function joinAgentTopicHistoryPath(agentDataPath, topicId) {
+    const base = String(agentDataPath || '').replace(/[\\/]+$/, '');
+    const sep = base.includes('\\') && !base.includes('/') ? '\\' : '/';
+    return `${base}${sep}topics${sep}${topicId}${sep}history.json`;
+}
 
 export const chatManager = (() => {
     // --- Private Variables ---
@@ -1602,7 +1607,7 @@ export const chatManager = (() => {
         if (abortIfStale()) return;
 
         if (electronAPI.watcherStart && agentConfigForHistory?.agentDataPath) {
-            const historyFilePath = `${agentConfigForHistory.agentDataPath}\\topics\\${topicId}\\history.json`;
+            const historyFilePath = joinAgentTopicHistoryPath(agentConfigForHistory.agentDataPath, topicId);
             const watcherResult = await startOwnedHistoryWatcher(watcherLeaseToken, historyFilePath, itemId, topicId);
             if (abortIfStale() || watcherResult?.stale || watcherResult?.success === false) return;
             // watcher 启动前的文件变更没有通知可重放，启动后补读覆盖整个投影空窗。
@@ -2619,7 +2624,7 @@ export const chatManager = (() => {
                 // 🔧 关键修复：为新建的话题启动文件监听器
                 const agentConfigForWatcher = currentSelectedItem.config || currentSelectedItem;
                 if (electronAPI.watcherStart && agentConfigForWatcher?.agentDataPath) {
-                    const historyFilePath = `${agentConfigForWatcher.agentDataPath}\\topics\\${result.topicId}\\history.json`;
+                    const historyFilePath = joinAgentTopicHistoryPath(agentConfigForWatcher.agentDataPath, result.topicId);
                     const watcherResult = await startOwnedHistoryWatcher(
                         watcherLease.token || null,
                         historyFilePath,
@@ -2782,17 +2787,40 @@ export const chatManager = (() => {
 
     // --- Canvas Integration ---
     const CANVAS_PLACEHOLDER = '{{VCPChatCanvas}}';
+    const CANVAS_PLACEHOLDER_CLUSTER_RE = /[ \t]*(?:\{\{VCPChatCanvas\}\}[ \t]*)+/g;
+
+    function stripCanvasPlaceholder(rawValue) {
+        if (typeof rawValue !== 'string' || !rawValue.includes(CANVAS_PLACEHOLDER)) return rawValue;
+        return rawValue.replace(CANVAS_PLACEHOLDER_CLUSTER_RE, (match, offset, source) => {
+            const end = offset + match.length;
+            const atLineStart = offset === 0 || source[offset - 1] === '\n' || source[offset - 1] === '\r';
+            const atLineEnd = end === source.length || source[end] === '\n' || source[end] === '\r';
+            if (atLineStart || atLineEnd) return '';
+            return match.length > CANVAS_PLACEHOLDER.length ? ' ' : '';
+        });
+    }
+
+    function notifyMessageInputChanged(messageInput) {
+        if (!messageInput) return;
+        uiHelper.autoResizeTextarea(messageInput);
+        const EventCtor = messageInput.ownerDocument?.defaultView?.Event
+            || (typeof Event === 'function' ? Event : null);
+        if (typeof EventCtor === 'function' && typeof messageInput.dispatchEvent === 'function') {
+            messageInput.dispatchEvent(new EventCtor('input', { bubbles: true }));
+        }
+    }
 
     function handleCanvasContentUpdate(data) {
         if (disposed) return;
         isCanvasWindowOpen = true;
         const { messageInput } = elements;
+        if (!messageInput) return;
         // If the canvas is open and there's content, ensure the placeholder is in the input
         if (!messageInput.value.includes(CANVAS_PLACEHOLDER)) {
-            // Add a space for better formatting if the input is not empty
-            const prefix = messageInput.value.length > 0 ? ' ' : '';
+            // Add a space only when following non-whitespace text on the same line
+            const prefix = messageInput.value.length > 0 && !/\s$/.test(messageInput.value) ? ' ' : '';
             messageInput.value += prefix + CANVAS_PLACEHOLDER;
-            uiHelper.autoResizeTextarea(messageInput);
+            notifyMessageInputChanged(messageInput);
         }
     }
 
@@ -2800,11 +2828,11 @@ export const chatManager = (() => {
         if (disposed) return;
         isCanvasWindowOpen = false;
         const { messageInput } = elements;
-        // Remove the placeholder when the window is closed
+        if (!messageInput) return;
+        // Remove the placeholder while preserving user line breaks and intentional indentation
         if (messageInput.value.includes(CANVAS_PLACEHOLDER)) {
-            // Also remove any surrounding whitespace for cleanliness
-            messageInput.value = messageInput.value.replace(new RegExp(`\\s*${CANVAS_PLACEHOLDER}\\s*`, 'g'), '').trim();
-            uiHelper.autoResizeTextarea(messageInput);
+            messageInput.value = stripCanvasPlaceholder(messageInput.value);
+            notifyMessageInputChanged(messageInput);
         }
     }
 
