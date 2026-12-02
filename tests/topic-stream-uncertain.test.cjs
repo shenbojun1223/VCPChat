@@ -14,6 +14,18 @@ const createCapabilities = vm.runInNewContext(
     { console, isSideChatChildTopicId: () => false },
 );
 
+// 适配器的第三个形参由 mainChatSurfaceAdapter.js:226 的 createUnsavedReplyRecovery 注入。
+// persistTerminal 的 catch 分支先调用 recovery.retain 交出未保存回复，再上报待核实；
+// renderError 用 recovery.has 判断是否已被接管。缺这个实参会让 catch 路径直接抛 TypeError。
+function createRecoveryStub() {
+    const retained = [];
+    return {
+        retained,
+        retain(projected, error) { retained.push({ projected, error }); },
+        has: () => false,
+    };
+}
+
 for (const mode of ['saved', 'failed', 'journal-rejected', 'journal-threw', 'no-token']) {
     test(`stream terminal uncertainty uses actual adapter capability: ${mode}`, async () => {
         const failure = new Error('controlled terminal save failure');
@@ -31,6 +43,7 @@ for (const mode of ['saved', 'failed', 'journal-rejected', 'journal-threw', 'no-
             async topicAdmissionRelease() { assert.fail('failed persistence must not release ownership'); },
         };
         const root = { ownerDocument: { defaultView: { chatAPI: api } } };
+        const recovery = createRecoveryStub();
         const capabilities = createCapabilities(root, {
             streamProjection: {},
             historyPersistence: {
@@ -43,7 +56,7 @@ for (const mode of ['saved', 'failed', 'journal-rejected', 'journal-threw', 'no-
             getSelection() {},
             getTopicId() {},
             reportError(...args) { reports.push(args); },
-        });
+        }, recovery);
         const projected = { context: {
             agentId: 'a', topicId: 't',
             ...(mode === 'no-token' ? {} : { admissionToken: 'lease' }),
@@ -61,6 +74,12 @@ for (const mode of ['saved', 'failed', 'journal-rejected', 'journal-threw', 'no-
             assert.equal(calls[0].error, failure.message);
         }
         assert.equal(reports.length, mode.startsWith('journal-') ? 1 : 0);
+        // 持久化失败必须先把未保存回复交给 recovery 保留，再上报待核实。
+        assert.equal(recovery.retained.length, mode === 'saved' ? 0 : 1);
+        if (recovery.retained.length) {
+            assert.equal(recovery.retained[0].projected, projected);
+            assert.equal(recovery.retained[0].error, failure);
+        }
     });
 }
 for (const fails of [false, true]) {
@@ -85,7 +104,7 @@ for (const fails of [false, true]) {
                 finishStreamContextCompaction: () => assert.fail('must not run second compression continuation'),
                 attemptTopicSummarizationIfNeeded: () => assert.fail('relay owns post-commit sequencing'),
             },
-        });
+        }, createRecoveryStub());
         const operation = capabilities.afterPersist({
             terminal: { kind: 'cancelled', fullResponse: 'tools returned' },
             finalized: { context, content: 'tools returned' }, context, messageId: 'live',
@@ -125,7 +144,7 @@ for (const phase of ['transport', 'projection', 'persistence']) {
                     hasStreamAdmissionRelay: () => true,
                     finishStreamAdmissionRelay: async () => { relays++; },
                 },
-            });
+            }, createRecoveryStub());
             if (phase === 'transport') {
                 await capabilities.afterPersist({
                     terminal: { kind: 'failed', error: new Error('terminated') },
