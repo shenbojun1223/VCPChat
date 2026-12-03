@@ -771,7 +771,8 @@ mainChatSettingsPresentationOwner.configureStartup({
             messagesRoot: chatMessagesDiv,
             outlineScope: () => [currentSelectedItemRef.get()?.id, currentTopicIdRef.get()],
             readOutline: (...args) => chatAPI.getTopicOutline(...args),
-            releaseFollow: () => uiHelperFunctions.releaseChatScrollFollow?.()
+            releaseFollow: () => uiHelperFunctions.releaseChatScrollFollow?.(),
+            onJumpUnavailable: () => uiHelperFunctions.showToastNotification('目标楼层尚未就绪或已变更，请稍后重试。', 'info'),
         });
         conversationTurnNavigator.mount();
     };
@@ -786,7 +787,22 @@ mainChatSettingsPresentationOwner.configureStartup({
         }
         syncConversationTurnNavigator();
     };
+    // 这个 handler 末尾已经调用 syncConversationTurnNavigator，故不再并入上游
+    // 5b9789a4 那条独立的 global-settings-updated 监听——否则同一事件会触发两次同步。
     window.addEventListener('global-settings-updated', handleGlobalSettingsUpdated);
+    // 上游 5b9789a4 新增：后台话题活动变更后让导航器重算大纲
+    // （preloads/api/chat.js 的 topic-activity-changed → navigator.invalidateOutline）。
+    if (chatAPI.onTopicActivityChanged) {
+        ownedRendererSubscriptions.add(createOwnedPreloadSubscription({
+            subscribe: chatAPI.onTopicActivityChanged,
+            consume: ({ itemType, itemId, topicId }) => {
+                const selected = currentSelectedItemRef.get();
+                if (selected?.type === itemType && selected.id === itemId && currentTopicIdRef.get() === topicId) {
+                    conversationTurnNavigator?.invalidateOutline();
+                }
+            },
+        }));
+    }
     const releaseExternalSettings = chatAPI?.onSettingsExternalUpdated?.(payload => {
         const nextSettings = payload?.settings || payload;
         if (nextSettings && typeof nextSettings === 'object') {
@@ -1361,6 +1377,9 @@ mainChatSettingsPresentationOwner.configureStartup({
             uiHelperFunctions.showToastNotification("聊天记录已同步。", "info");
             if (chatManager && typeof chatManager.syncHistoryFromFile === 'function') {
                 await chatManager.syncHistoryFromFile(agentId, selectedItem.type, topicId);
+                if (lifecycle.isActive() && currentSelectedItemRef.get()?.id === agentId && currentTopicIdRef.get() === topicId) {
+                    conversationTurnNavigator?.invalidateOutline();
+                }
             }
         }
         },

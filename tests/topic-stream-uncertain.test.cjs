@@ -9,10 +9,11 @@ const source = fs.readFileSync(path.join(__dirname, '../modules/renderer/mainCha
 const begin = source.indexOf('function createStreamCapabilities(');
 const end = source.indexOf('/** Main-window composition owner.', begin);
 assert.ok(begin >= 0 && end > begin);
-const createCapabilities = vm.runInNewContext(
+const loadCapabilities = vm.runInNewContext(
     `${source.slice(begin, end)}; createStreamCapabilities`,
     { console, isSideChatChildTopicId: () => false },
 );
+const createCapabilities = (root, services) => loadCapabilities(root, services, { retain() {} });
 
 // 适配器的第三个形参由 mainChatSurfaceAdapter.js:226 的 createUnsavedReplyRecovery 注入。
 // persistTerminal 的 catch 分支先调用 recovery.retain 交出未保存回复，再上报待核实；
