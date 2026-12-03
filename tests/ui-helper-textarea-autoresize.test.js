@@ -11,6 +11,10 @@ const chatManagerRawSource = fs.readFileSync('modules/chatManager.js', 'utf8');
 function stripChatManagerImports(source) {
     return source
         .replace(/import\s*\{[\s\S]*?\}\s*from\s*['"][^'"]+['"];\s*/g, '')
+        // 无 from 子句的副作用导入（如 import './shared/brace-path-mentions.js';）。
+        // 运行时由 main.html 的 script 标签挂 global，消费点一律走 globalThis.X?. 可选链，
+        // 剥掉后相关分支整条短路，不影响本夹具断言的 composer 高度行为。
+        .replace(/import\s+['"][^'"]+['"];\s*/g, '')
         .replace(/\bexport\s+(?=const\s+chatManager\b)/, '');
 }
 

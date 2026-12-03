@@ -58,6 +58,10 @@ function createFixture(options = {}) {
         .replace(/import\s*\{[^}]*\}\s*from\s*['"]\.\/chat\/contextCompaction(?:Service|State)\.js['"];\s*/g, '')
         .replace(/import\s*\{[\s\S]*?\}\s*from\s*['"]\.\/chat\/singleChatRequestOrchestrator\.js['"];\s*/, '')
         .replace(/import\s*\{\s*publishConversationSelection\s*\}\s*from\s*['"][^'"]+['"];\s*/, '')
+        // 无 from 子句的副作用导入（如 import './shared/brace-path-mentions.js';）。
+        // 它们在运行时由 main.html 的 script 标签挂 global，消费点一律用 globalThis.X?. 可选链守卫，
+        // 剥掉后相关分支整条短路，不会让本夹具的断言失去意义。
+        .replace(/import\s+['"][^'"]+['"];\s*/g, '')
         .replace(/\bexport\s+(?=const\s+chatManager\b)/, '');
     // 切换完成时发出去的会话，记下来给断言用
     window.__publishedSelections = [];
