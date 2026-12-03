@@ -350,12 +350,16 @@ function cleanFileSource(sourcePath, options = {}) {
 
 /**
  * 为实时引用建立内容寻址快照，作为多端同步身份。
- * 实时引用不复制原文件，但同步协议要求每个附件有合法 SHA-256：
- * 手机 Rust 侧 sync_wire.rs 的 message_fingerprint 对 canonical 附件强取 hash，
- * 缺失即硬失败；放行无哈希附件只会把错误从桌面转移到手机。
+ * 实时引用不复制原文件，但同步投影要求附件带合法 SHA-256 才能被对端取回：
+ * 手机 Rust 侧 sync_wire.rs 的 canonicalize 在 hash 缺失/非法/冲突时执行
+ * `return Ok(None)`（见 sync_wire.rs 的 hash 裁决分支）——丢弃该附件并留下警告，
+ * 消息本身与其余附件照常同步，不是硬失败。
  * 快照按 `<sha256><ext>` 落在附件库，与 storeFile 同形，使 desktopSync 的
  * findAttachment/uploadAttachment 能直接命中并上传，对端据此得到完整文件。
- * 失败时返回 hash:null，退回旧行为（同步投影忽略该附件），不阻断附件创建。
+ * 失败时返回 hash:null，该附件不进同步投影，但不阻断附件创建。
+ *
+ * 调用边界见 createLiveFileReference：external 与用户批准的超大文件不取快照，
+ * 否则「零复制引用」会在附件库留下整份副本，违背该模式的存在意义。
  */
 async function storeLiveReferenceSnapshot(resolvedPath, originalName) {
     if (!ATTACHMENTS_DIR) {
@@ -462,7 +466,17 @@ async function createLiveFileReference(sourcePath, originalName, fileTypeHint = 
 
     // 同步身份：快照代表“附加那一刻”的内容，供其他设备下载；
     // 本机上下文构建仍按 sourcePath 读真实文件，实时特性不受影响。
-    const snapshot = await storeLiveReferenceSnapshot(resolvedPath, name);
+    //
+    // 零拷贝边界（两类不取快照，hash 保持 null）：
+    // - external：指向本机任意路径，对端拿到哈希也无从还原归属，且用户选它正是为了不产生副本；
+    // - allowOversize：用户勾选放行的超大文件（>WORKSPACE_LIVE_MAX_BYTES），复制整份副本
+    //   与「零复制」直接矛盾——实测一个 1MB+ 日志会在附件库落下等大的副本。
+    // 工作区常规引用仍保留快照，保住多端同步身份。
+    // 放弃同步身份的代价有界：sync_wire.rs 对无 hash 附件只丢该附件并留警告，消息照常同步。
+    const skipSyncSnapshot = isExternal || allowOversize;
+    const snapshot = skipSyncSnapshot
+        ? { hash: null, internalFileName: null }
+        : await storeLiveReferenceSnapshot(resolvedPath, name);
 
     const attachmentData = {
         id: `${idPrefix}_${pathHash}`,
