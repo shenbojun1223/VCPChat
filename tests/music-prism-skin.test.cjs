@@ -245,7 +245,14 @@ test('MusicPrismCrystal and MusicPrismWebGL export procedural renderers with zer
     }
 });
 
-test('All Prism Mirror modules stay under the 64KB architecture budget with zero external assets', () => {
+test('All Prism Mirror modules honour the architecture.json size budget and baseline with zero external assets', () => {
+    // 与 scripts/music-arch.mjs 的 check 同源：未登记的文件受 sizeBudgetBytes 约束；
+    // 已登记进 sizeBaseline 的巨型文件走棘轮，只允许在基线上再长 GROWTH_SLACK。
+    const registry = JSON.parse(readText('Musicmodules/architecture.json'));
+    const budget = registry.sizeBudgetBytes;
+    const baseline = registry.sizeBaseline || {};
+    const GROWTH_SLACK = 0.1;
+    assert.equal(typeof budget, 'number', 'architecture.json must declare sizeBudgetBytes');
     const files = [
         'Musicmodules/music-theme/music-prism-tokens.css',
         'Musicmodules/music-theme/music-prism-skin.css',
@@ -264,7 +271,12 @@ test('All Prism Mirror modules stay under the 64KB architecture budget with zero
     for (const rel of files) {
         const abs = path.join(ROOT, rel);
         const bytes = fs.statSync(abs).size;
-        assert.ok(bytes < 65536, `${rel} must be under 64KB (got ${bytes} bytes)`);
+        const base = baseline[rel];
+        if (base === undefined) {
+            assert.ok(bytes <= budget, `${rel} must stay within the ${Math.round(budget / 1024)}KB budget (got ${bytes} bytes); split it or register it in architecture.json sizeBaseline`);
+        } else {
+            assert.ok(bytes <= base * (1 + GROWTH_SLACK), `${rel} is a registered giant (baseline ${base} bytes) and must not grow past +${GROWTH_SLACK * 100}% (got ${bytes} bytes)`);
+        }
         const src = fs.readFileSync(abs, 'utf8');
         assert.doesNotMatch(src, /data:image\/(png|jpeg|webp)|https?:\/\/.+\.(png|jpg|jpeg|webp)/i, `${rel} must not rely on external images`);
     }
