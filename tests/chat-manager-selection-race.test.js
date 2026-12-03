@@ -3,6 +3,11 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { JSDOM } = require('jsdom');
 
+// 上游 5b9789a4 把 chatManager 的「话题是否未命名」判断抽到共享模块，改走
+// globalThis.topicTitleInput.isUntitled；运行时由 main.html 的 script 标签挂载。
+// 本夹具用 window.eval 在 JSDOM 上下文里执行 chatManager 源码，那里的 globalThis
+// 就是 dom.window，所以注入点在 createFixture 里挂 window，而不是 Node 侧 globalThis。
+
 let compactionDependencies;
 test.before(async () => {
     compactionDependencies = {
@@ -44,6 +49,9 @@ function createFixture(options = {}) {
         return parts;
     };
     Object.assign(window, compactionDependencies);
+    // attemptTopicSummarizationIfNeeded 会读 globalThis.topicTitleInput.isUntitled，
+    // 在 window.eval 的上下文里即 window.topicTitleInput。
+    window.topicTitleInput = require('../modules/shared/topicTitleInput');
     if (options.compactionService) window.createContextCompactionService = () => options.compactionService;
     const chatManagerSource = fs.readFileSync('modules/chatManager.js', 'utf8')
         .replace(/import\s*\{\s*nonStreamReplyTerminal\s*\}\s*from\s*['"]\.\/chat\/nonStreamReplyTerminal\.js['"];\s*/, '')

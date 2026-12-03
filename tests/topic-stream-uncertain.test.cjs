@@ -13,7 +13,10 @@ const loadCapabilities = vm.runInNewContext(
     `${source.slice(begin, end)}; createStreamCapabilities`,
     { console, isSideChatChildTopicId: () => false },
 );
-const createCapabilities = (root, services) => loadCapabilities(root, services, { retain() {} });
+// 上游 5b9789a4 也修了同一个缺参 bug，但它的默认桩只有空 retain()，无法观测
+// persistTerminal 的失败路径是否真的把未保存回复交给了 recovery。保留上游默认桩供
+// 不关心该契约的用例使用，同时允许显式注入带记录的 stub——否则第三实参会被静默吞掉。
+const createCapabilities = (root, services, recovery = { retain() {} }) => loadCapabilities(root, services, recovery);
 
 // 适配器的第三个形参由 mainChatSurfaceAdapter.js:226 的 createUnsavedReplyRecovery 注入。
 // persistTerminal 的 catch 分支先调用 recovery.retain 交出未保存回复，再上报待核实；
