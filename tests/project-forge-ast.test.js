@@ -10,6 +10,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const cp = require('child_process');
 
 const forge = require('../VCPDistributedServer/Plugin/ProjectForge/ProjectForgeService');
 const SR = require('../VCPDistributedServer/Plugin/ProjectForge/symbolResolver');
@@ -17,6 +18,12 @@ const { IndexerClient, resolveDefaultBinaryPath } = require('../VCPDistributedSe
 
 const HAS_BIN = fs.existsSync(resolveDefaultBinaryPath());
 const SKIP_BIN = HAS_BIN ? false : '未找到索引器二进制（npm run build:pf-indexer 构建后再跑）';
+// 原生存储服务二进制。native 后端（Rust 单写入器）专属段要靠它播种一个合规库，
+// 查询索引器（projectforge_indexer）与它是两条独立路径，缺一不影响另一条。
+const STORAGE_BIN = path.join(__dirname, '..', 'VCPDistributedServer', 'Plugin', 'ProjectForge',
+    'bin', `${process.platform}-${process.arch}`,
+    process.platform === 'win32' ? 'projectforge-storage.exe' : 'projectforge-storage');
+const SKIP_STORAGE = fs.existsSync(STORAGE_BIN) ? false : '未找到原生存储服务二进制（bin/<platform>-<arch>/projectforge-storage）';
 const quiet = { log() {}, warn() {}, error() {} };
 
 let tmp;
@@ -88,6 +95,51 @@ async function newProject(name) {
     const pid = r.details.project.id;
     await call({ command: 'CreateFile', projectId: pid, path: 'src/a.js', content: FIXTURE, reason: 'fixture' });
     return { pid, root: path.join(wsRoot, name) };
+}
+
+// 显式选 native 后端：storageRouter 只看 PROJECTFORGE_NATIVE_DB_PATH 这个键在不在。
+// 库不能复用 JS 侧旧库，必须由 Rust 服务自己建（schema_version=2 / service_schema_version=5）。
+function initNative(extra = {}) {
+    const db = path.join(tmp, `native-${Date.now()}-${Math.random().toString(16).slice(2)}.db`);
+    const seed = cp.spawnSync(STORAGE_BIN, ['--storage-service', '--db', db], {
+        input: `${JSON.stringify({ id: 1, method: 'shutdown' })}\n`,
+        encoding: 'utf8', timeout: 20000, windowsHide: true,
+    });
+    assert.equal(seed.status, 0, seed.stderr);
+    forge.initialize({
+        config: { PROJECTFORGE_NATIVE_DB_PATH: db },
+        serviceBinaryPath: STORAGE_BIN,
+        services: {
+            workspaceService: {
+                list: () => [{ id: 'ws1', alias: 'demo', path: wsRoot, enabled: true, status: 'ready' }],
+            getActiveWorkspaceId: () => 'ws1',
+            },
+        },
+        trash: async abs => fs.rmSync(abs, { force: true }),
+        logger: quiet,
+        ...extra,
+    });
+    return db;
+}
+
+// 查询索引器缺失时，两个后端都成立的那部分：符号类命令各自给明确提示，
+// 行号编辑与文本 find 照常可用。不含 EditCode symbol=（两侧结果相反，各自单列）。
+async function degradeShared(root, pid) {
+    const abs = path.join(root, 'src/a.js');
+    const o = textOf(await call({ command: 'Outline', projectId: pid, path: 'src/a.js' }));
+    assert.match(o, /AST 索引器不可用.*lines \/ target/);
+    await assert.rejects(call({ command: 'FindSymbol', projectId: pid, name: 'calc' }), /需要 AST 索引器/);
+    const rc = await call({ command: 'ReadCode', projectId: pid, path: 'src/a.js#calc' });
+    assert.match(textOf(rc), /AST 索引器不可用/);
+    const line = fs.readFileSync(abs, 'utf8').split('\n').findIndex(l => l.trim() === 'return a + 1;') + 1;
+    assert.ok(line > 0, '夹具里应当留有 return a + 1;');
+    const ok = await call({ command: 'EditCode', projectId: pid, path: 'src/a.js', reason: '行号编辑',
+        start: String(line), end: String(line), expect: '    return a + 1;', content: '    return a + 2;' });
+    assert.equal(ok.details.status, 'ok', textOf(ok));
+    assert.match(fs.readFileSync(abs, 'utf8'), /return a \+ 2;/);
+    const found = await call({ command: 'ReadCode', projectId: pid, path: 'src/a.js', find: 'return a + 2;' });
+    assert.match(textOf(found), /return a \+ 2;/);
+    return textOf(found);
 }
 
 // ---------------- 纯函数 ----------------
@@ -235,29 +287,46 @@ test('BOM + CRLF 文件按符号编辑后保持换行风格', { skip: SKIP_BIN }
 });
 
 // ---------------- 降级 ----------------
+// 查询索引器缺失时 EditCode symbol= 的结果按后端相反，必须分开断言：
+// native（Rust 单写入器）在同一快照上自行解析符号，不依赖查询索引器 → 照常写入；
+// legacy（JS 存储）的符号定位只消费 indexer.outline() 的输出，没有独立解析能力 → 必须明确拒绝。
 
-test('降级：二进制缺失时新命令给提示，旧命令照常', async () => {
+const DEGRADE_SYMBOL_CONTENT = '/** 原生计算 */\nfunction calc(a) {\n    return a + 1;\n}';
+
+test('降级·legacy 后端：EditCode symbol= 明确拒绝且不写盘，行号与文本定位照常', async () => {
     await forge.cleanup();
     init({ indexerBinaryPath: path.join(tmp, 'missing', 'projectforge_indexer.exe') });
     try {
-        const { pid, root } = await newProject('degrade');
-        const o = textOf(await call({ command: 'Outline', projectId: pid, path: 'src/a.js' }));
-        assert.match(o, /AST 索引器不可用.*lines \/ target/);
-        await assert.rejects(call({ command: 'FindSymbol', projectId: pid, name: 'calc' }), /需要 AST 索引器/);
-        const rc = await call({ command: 'ReadCode', projectId: pid, path: 'src/a.js#calc' });
-        assert.match(textOf(rc), /AST 索引器不可用/);
-        // 查询索引器故障不阻断独立服务的原生符号规划；保持函数长度供后续原行号验证。
-        const ec = await call({ command: 'EditCode', projectId: pid, path: 'src/a.js', reason: '原生符号编辑', symbol: 'calc', content: '/** 原生计算 */\nfunction calc(a) {\n    return a + 1;\n}' });
-        assert.equal(ec.details.status, 'ok', textOf(ec));
-        assert.match(fs.readFileSync(path.join(root, 'src/a.js'), 'utf8'), /function calc\(a\)/);
+        const { pid, root } = await newProject('degrade-legacy');
+        const abs = path.join(root, 'src/a.js');
+        const before = fs.readFileSync(abs, 'utf8');
+        const ec = await call({ command: 'EditCode', projectId: pid, path: 'src/a.js', reason: '符号编辑',
+            symbol: 'calc', content: DEGRADE_SYMBOL_CONTENT });
+        assert.equal(ec.details.status, 'error', textOf(ec));
+        assert.match(textOf(ec), /AST 索引器不可用.*lines \/ target/);
+        // 拒绝不等于没有副作用：atomic 模式下整串不写，文件必须逐字节不变。
+        assert.equal(fs.readFileSync(abs, 'utf8'), before, 'atomic 拒绝后文件必须零改动');
+        await degradeShared(root, pid);
+    } finally {
+        await forge.cleanup();
+        init();
+    }
+});
 
-        // 行号编辑仍工作；无查询AST时只保证find命中，不伪造包围符号。
-        const ok = await call({ command: 'EditCode', projectId: pid, path: 'src/a.js', reason: '行号编辑', start: '16', end: '16', expect: '    return a + 1;', content: '    return a + 2;' });
-        assert.equal(ok.details.status, 'ok', textOf(ok));
-        assert.match(fs.readFileSync(path.join(root, 'src/a.js'), 'utf8'), /return a \+ 2;/);
-        const found = await call({ command: 'ReadCode', projectId: pid, path: 'src/a.js', find: 'return a + 2;' });
-        assert.match(textOf(found), /return a \+ 2;/);
-        assert.doesNotMatch(textOf(found), /in calc/);
+test('降级·native 后端：查询索引器缺失不阻断 Rust 的原生符号编辑', { skip: SKIP_STORAGE }, async () => {
+    await forge.cleanup();
+    try {
+        initNative({ indexerBinaryPath: path.join(tmp, 'missing', 'projectforge_indexer.exe') });
+        const { pid, root } = await newProject('degrade-native');
+        const abs = path.join(root, 'src/a.js');
+        const ec = await call({ command: 'EditCode', projectId: pid, path: 'src/a.js', reason: '原生符号编辑',
+            symbol: 'calc', content: DEGRADE_SYMBOL_CONTENT });
+        assert.equal(ec.details.status, 'ok', textOf(ec));
+        // 回读实际替换进去的新内容。只匹配夹具原有的 function calc(a) 是恒真断言，证明不了写入。
+        assert.match(fs.readFileSync(abs, 'utf8'), /\/\*\* 原生计算 \*\//);
+        const foundText = await degradeShared(root, pid);
+        // Rust 不按文本推断包围符号，无查询 AST 时只保证 find 命中。
+        assert.doesNotMatch(foundText, /in calc/);
     } finally {
         await forge.cleanup();
         init();
