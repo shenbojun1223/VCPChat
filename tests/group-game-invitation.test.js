@@ -780,7 +780,15 @@ for (const mode of ['sequential', 'invite_only']) {
         assert.equal(replayed[0].content.trim(), receipt.trim());
         const prose = messages[messages.indexOf(replayed[0]) + 1];
         assert.equal(prose?.role, 'assistant');
-        assert.match(prose.content[0].text, /^\[Agent A的发言\]:\s*final$/);
+        // 本地 68b3f564 在群聊出站边界把单元素 text 数组展平为字符串（ClaudeBridge 兼容），
+        // 官方无此行为故其断言只认数组形态。双形态读取，两侧意图都保留。
+        const proseText = typeof prose.content === 'string' ? prose.content : (() => {
+            assert.ok(Array.isArray(prose.content));
+            assert.equal(prose.content.length, 1);
+            assert.equal(prose.content[0].type, 'text');
+            return prose.content[0].text;
+        })();
+        assert.match(proseText, /^\[Agent A的发言\]:\s*final$/);
         assert.doesNotMatch(JSON.stringify(messages), /assistantSegments/);
     });
 }
