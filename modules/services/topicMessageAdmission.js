@@ -13,7 +13,7 @@ const copy = value => structuredClone(value);
  * store.save is an atomic durable replacement; store.load returns an array.
  */
 class TopicMessageAdmission {
-    constructor({ commit, advance, validate, store, publish = () => {}, logger = console,
+    constructor({ commit, advance, validate, store, publish = null, logger = console,
         maxAutoRounds = 8, verifyTerminal = null } = {}) {
         if (typeof commit !== 'function' || typeof validate !== 'function'
             || !store?.load || !store?.save) {
@@ -108,7 +108,7 @@ class TopicMessageAdmission {
             // Drop the entire interrupted topic's staging, not durable chat history.
             this.entries = saved.filter(entry => !interrupted.has(conversationKey(entry.scope)))
                 .map(entry => ({ ...copy(entry), state: 'recovered', error: null }));
-            if (interrupted.size) await this.store.save(copy(this.entries), [], copy([...this.dispatchReceipts.values()]));
+            if (interrupted.size) await this.writeJournal(this.entries, [], [...this.dispatchReceipts.values()]);
             this.ready = true;
             this.notify();
         });
@@ -130,7 +130,7 @@ class TopicMessageAdmission {
             catch (error) { this.logger.warn?.('[Admission] subscriber failed', error); }
         }
         for (const wake of [...this.waiters]) wake();
-        try { this.publish(this.snapshot()); }
+        try { this.publish?.(this.queuePreview()); }
         catch (error) { this.logger.warn?.('[Admission] publish failed', error); }
     }
 
@@ -139,11 +139,40 @@ class TopicMessageAdmission {
         return copy(this.entries.filter(entry => !key || conversationKey(entry.scope) === key));
     }
 
+    // List/push expose the same control-plane view. Do not clone the data plane
+    // first: embedded PDF frames may outweigh the rest of the journal by orders of magnitude.
+    queuePreview(scope) {
+        const key = scope ? conversationKey(scope) : null;
+        const clip = (value, limit) => typeof value !== 'string' ? undefined
+            : value.length <= limit ? value : `${value.slice(0, limit - 1)}…`;
+        const result = [];
+        for (const entry of this.entries) {
+            if (key && conversationKey(entry.scope) !== key) continue;
+            const { entryId, kind, state, committed, commitStarted, deferred, message } = entry;
+            result.push({ entryId, kind, state, committed, commitStarted, deferred,
+                scope: copy(entry.scope), error: clip(entry.error, 1024),
+                message: {
+                    name: clip(message?.name, 256),
+                    avatarUrl: message?.avatarUrl,
+                    content: clip(typeof message?.content === 'string' ? message.content : message?.content?.text, 512) || '',
+                },
+            });
+        }
+        return result;
+    }
+
+    writeJournal(entries, leases, receipts) {
+        // A store may opt in only if it captures an isolated snapshot synchronously.
+        // Other stores still get their own detached copy; never lend out mutable state.
+        if (this.store.snapshotsBeforeAwait === true) return this.store.save(entries, leases, receipts);
+        return this.store.save(copy(entries), copy(leases), copy(receipts));
+    }
+
     async save(next, standaloneLeases = this.standaloneLeases, dispatchReceipt = null) {
         const receipts = [...this.dispatchReceipts.values()];
         if (dispatchReceipt) receipts.push(dispatchReceipt);
         this.savingEntries = next;
-        try { await this.store.save(copy(next), copy(standaloneLeases), copy(receipts)); }
+        try { await this.writeJournal(next, standaloneLeases, receipts); }
         finally { this.savingEntries = null; }
         if (dispatchReceipt) this.dispatchReceipts.set(dispatchReceipt.key, dispatchReceipt);
         this.entries = next;
@@ -475,11 +504,11 @@ class TopicMessageAdmission {
                 conversationKey(entry.scope) === key && entry.leaseToken === token
                     ? { ...entry, leaseToken: candidate.token } : entry);
             // Do not publish/wake during the tentative journal write.
-            await this.store.save(copy(next), copy(nextLeases));
+            await this.writeJournal(next, nextLeases);
             const current = this.findWaitingHandoff(scope, handoffOwner);
             if (!current || current.token !== candidate.token) {
                 // Recovery is paused on restart even if this restoration itself fails.
-                await this.store.save(copy(previous), copy(previousLeases));
+                await this.writeJournal(previous, previousLeases);
                 return { success: false, code: 'HANDOFF_CANCELLED' };
             }
             this.entries = next;
@@ -740,6 +769,73 @@ class TopicMessageAdmission {
         this.listeners.clear();
         for (const wake of [...this.waiters]) wake(new Error('Admission disposed'));
         await this.tail.catch(() => {});
+    }
+
+    /**
+     * 在 Admission 串行锁内原地更新尚未提交进 history.json 的在途排队消息附件（支持单点匹配与 Hash 级联）。
+     * 绝不修改已提交（committed === true）或处于诊断/不完整状态的条目。
+     */
+    mutateQueuedMessageAttachments({ mode = 'single', target = null, oldHash = '', mapAttachment } = {}) {
+        if (typeof mapAttachment !== 'function') {
+            return Promise.resolve({ updatedEntries: 0, updatedAttachments: 0, touchedScopes: [] });
+        }
+        return this.run(async () => {
+            if (!this.ready || !Array.isArray(this.entries) || this.entries.length === 0) {
+                return { updatedEntries: 0, updatedAttachments: 0, touchedScopes: [] };
+            }
+            const normalizedOldHash = typeof oldHash === 'string' ? oldHash.trim().toLowerCase() : '';
+            const targetScopeKey = target?.scope?.itemId && target?.scope?.topicId
+                ? conversationKey({ itemType: target.scope.itemType || 'agent', itemId: target.scope.itemId, topicId: target.scope.topicId })
+                : '';
+
+            let updatedEntries = 0;
+            let updatedAttachments = 0;
+            const touchedScopes = [];
+
+            const nextEntries = this.entries.map(entry => {
+                if (entry.committed === true || !Array.isArray(entry.message?.attachments) || entry.message.attachments.length === 0) {
+                    return entry;
+                }
+                if (mode === 'single') {
+                    if (targetScopeKey && conversationKey(entry.scope) !== targetScopeKey) return entry;
+                    if (target?.messageId && entry.message.id !== target.messageId) return entry;
+                }
+
+                let entryChanged = false;
+                const nextAttachments = entry.message.attachments.map((att, idx) => {
+                    if (mode === 'single' && entryChanged) return att;
+                    if (mode === 'cascade') {
+                        const isLive = att?.isLiveReference === true || att?._fileManagerData?.isLiveReference === true;
+                        if (isLive) return att;
+                        const attHash = String(att?.hash || att?._fileManagerData?.hash || '').toLowerCase();
+                        if (!normalizedOldHash || attHash !== normalizedOldHash) return att;
+                    }
+                    const nextAtt = mapAttachment(att, idx, entry);
+                    if (nextAtt && nextAtt !== att) {
+                        entryChanged = true;
+                        updatedAttachments += 1;
+                        return nextAtt;
+                    }
+                    return att;
+                });
+
+                if (!entryChanged) return entry;
+                updatedEntries += 1;
+                touchedScopes.push(copy(entry.scope));
+                return {
+                    ...entry,
+                    message: {
+                        ...entry.message,
+                        attachments: nextAttachments,
+                    },
+                };
+            });
+
+            if (updatedEntries > 0) {
+                await this.save(nextEntries);
+            }
+            return { updatedEntries, updatedAttachments, touchedScopes };
+        });
     }
 }
 

@@ -181,3 +181,24 @@ test('ordinary queued message commits once without changing the dispatch ledger'
         assert.deepEqual(await fs.readJson(file), { version: 3, entries: [], standaloneLeases: [], dispatchReceipts: receipts });
     } finally { await service.dispose(); }
 });
+
+test('admission lends state only to a journal that snapshots synchronously', async () => {
+    const { TopicMessageAdmission } = require('../modules/services/topicMessageAdmission');
+    for (const snapshotsBeforeAwait of [false, true]) {
+        let received;
+        const entries = [{ message: { imageFrames: ['AAAA'] } }];
+        const service = new TopicMessageAdmission({
+            commit() {}, validate() {}, store: {
+                snapshotsBeforeAwait,
+                load: async () => [],
+                async save(next) {
+                    received = next;
+                    if (!snapshotsBeforeAwait) next[0].message.imageFrames.push('cannot escape');
+                },
+            },
+        });
+        await service.writeJournal(entries, [], []);
+        assert.equal(received === entries, snapshotsBeforeAwait);
+        assert.deepEqual(entries[0].message.imageFrames, ['AAAA']);
+    }
+});

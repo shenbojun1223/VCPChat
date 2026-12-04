@@ -436,6 +436,7 @@ function initialize(mainWindow, context) {
         fileWatcher,
         agentConfigManager,
         settingsManager,
+        composerDraftStore = null,
         historyMutationQueue = new HistoryMutationQueue({ userDataDir: USER_DATA_DIR, fileWatcher })
     } = context;
 
@@ -463,6 +464,15 @@ function initialize(mainWindow, context) {
     if (ipcHandlersRegistered) {
         return;
     }
+
+    ipcMain.handle('composer-drafts:take', async () => {
+        if (!composerDraftStore) return { success: true, drafts: {} };
+        return composerDraftStore.takePersisted();
+    });
+
+    ipcMain.on('composer-drafts:patch', (_event, patch) => {
+        composerDraftStore?.applyPatch(patch);
+    });
 
     ipcMain.handle('claim-pending-flowlock-topic', async (event, agentId, constraints = {}) => {
         if (!agentId) {
@@ -922,12 +932,10 @@ function initialize(mainWindow, context) {
     ipcMain.handle('get-chat-history', async (event, agentId, topicId) => {
         if (!topicId) return { error: `获取Agent ${agentId} 聊天历史失败: topicId 未提供。` };
         try {
-            const historyFile = path.join(USER_DATA_DIR, agentId, 'topics', topicId, 'history.json');
-            // 只读获取历史绝不创建目录，防止已删除的话题被并发的列表未读统计或懒加载重新创建出空文件夹
-            if (await fs.pathExists(historyFile)) {
-                return await fs.readJson(historyFile);
-            }
-            return [];
+            return await historyMutationQueue.readCached(
+                { itemId: agentId, itemType: 'agent', topicId },
+                { clone: false }
+            );
         } catch (error) {
             console.error(`获取Agent ${agentId} 话题 ${topicId} 聊天历史失败:`, error);
             return { error: error.message };
@@ -1117,6 +1125,7 @@ function initialize(mainWindow, context) {
                         { itemId: agentId, itemType: 'agent', topicId: topicIdToDelete },
                         () => fs.remove(topicDataDir)
                     );
+                    historyMutationQueue.invalidateCache({ itemId: agentId, itemType: 'agent', topicId: topicIdToDelete });
                 } }).catch(async error => {
                     await removeTopicDeletions(USER_DATA_DIR, [tombstone]).catch(() => {});
                     throw error;

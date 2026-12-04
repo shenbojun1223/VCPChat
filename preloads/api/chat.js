@@ -10,6 +10,7 @@ module.exports = {
     api: {
         // 话题
         openTopicLibrary: send('open-topic-library', 'scope', 'sortPreferences'),
+        openScholar: send('open-scholar'),
         updateTopicLibrarySort: send('topic-library:sort-source-changed', 'sortPreferences'),
         getTopicActivityTimes: invoke('get-topic-activity-times', 'itemId', 'topicIds'),
         onTopicActivityChanged: on('topic-activity-changed'),
@@ -70,7 +71,7 @@ module.exports = {
         interruptVcpRequest: invoke('interrupt-vcp-request', 'data'),
         setToolLoopCompressionReady: invoke('tool-loop:compression-ready', 'messageId', 'needed'),
 
-        // 附件
+        // 附件与按话题草稿
         handleFilePaste: invoke('handle-file-paste', 'agentId', 'topicId', 'fileData'),
         handleTextPasteAsFile: invoke('handle-text-paste-as-file', 'agentId', 'topicId', 'textContent'),
         handleFileDrop: invoke('handle-file-drop', 'agentId', 'topicId', 'droppedFilesData').roles('chat', 'desktop'),
@@ -79,5 +80,7 @@ module.exports = {
         )),
         resolveSourceLinks: invoke('resolve-source-links', (agentId, topicId, paths, options = {}) => [agentId, topicId, paths, options]),
         onAddFileToInput: on('add-file-to-input'),
+        takeComposerDrafts: invoke('composer-drafts:take'),
+        patchComposerDrafts: send('composer-drafts:patch', 'patch'),
     },
 };
