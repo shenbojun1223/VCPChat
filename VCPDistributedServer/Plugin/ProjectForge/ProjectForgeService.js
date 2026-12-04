@@ -1125,23 +1125,85 @@ function runTracked(start) {
     return task.finally(() => activeRuns.delete(task));
 }
 
+function formatQueryDiagnosticsNote(diag, value) {
+    const { formatBytesHuman } = require('./queryPrimitives');
+    const notes = [];
+    const searches = Array.isArray(diag?.searches) ? diag.searches : [];
+    let recommendCodeSearcher = false;
+    if (searches.length > 0) {
+        const totalCandidates = searches.reduce((sum, s) => sum + (s.candidateFiles || 0), 0);
+        const totalScanned = searches.reduce((sum, s) => sum + (s.scannedFiles || 0), 0);
+        const totalSkippedLarge = searches.reduce((sum, s) => sum + (s.skippedLargeFiles || 0), 0);
+        const totalSkippedBinary = searches.reduce((sum, s) => sum + (s.skippedBinaryFiles || 0), 0);
+        const hitLimitedCount = searches.filter((s) => s.hitLimitReached).length;
+        const samples = [];
+        for (const s of searches) {
+            for (const sample of (s.skippedLargeSamples || [])) {
+                if (samples.length < 3 && !samples.some((x) => x.path === sample.path)) samples.push(sample);
+            }
+        }
+        const parts = [];
+        if (typeof diag.workspaceTotalFiles === 'number') {
+            parts.push(`工程共索引 ${diag.workspaceTotalFiles} 个文件${diag.workspaceScanTruncated ? `（已达 ${diag.maxFiles} 文件扫描上限）` : ''}`);
+        }
+        parts.push(`本次 q.search 共 ${searches.length} 次，匹配候选 ${totalCandidates} 文件次、实扫 ${totalScanned} 文件次`);
+        parts.push(`累计读盘 ${formatBytesHuman(diag.totalBytesUsed)} / ${formatBytesHuman(diag.maxTotalBytes)} 上限`);
+        if (hitLimitedCount > 0) {
+            parts.push(`有 ${hitLimitedCount} 次达到单次命中上限提前收束`);
+        }
+        if (totalSkippedLarge > 0) {
+            const sampleText = samples.length
+                ? `（如 ${samples.map((s) => `${s.path} [${formatBytesHuman(s.size)}]`).join('、')}${totalSkippedLarge > samples.length ? ' 等' : ''}）`
+                : '';
+            parts.push(`静默跳过 >${formatBytesHuman(diag.maxFileBytes)} 大文件 ${totalSkippedLarge} 次${sampleText}`);
+            recommendCodeSearcher = true;
+        }
+        if (totalSkippedBinary > 0) {
+            parts.push(`跳过二进制文件 ${totalSkippedBinary} 次`);
+        }
+        if (diag.totalBytesUsed >= diag.maxTotalBytes * 0.5 || diag.workspaceScanTruncated) {
+            recommendCodeSearcher = true;
+        }
+        notes.push(parts.join('，') + '。');
+    } else if (diag?.workspaceScanTruncated) {
+        notes.push(`工程文件数超过 ${diag.maxFiles} 个扫描上限，列表已截断。`);
+    }
+    if (value && typeof value === 'object' && value._truncated === true) {
+        notes.push(`返回 JSON 超过输出软上限（原始 ${formatBytesHuman(value.totalBytes)}，已展示 ${formatBytesHuman(value.shownBytes)}），可在脚本内先聚合或分页。`);
+    }
+    if (recommendCodeSearcher) {
+        notes.push('若需全仓或超大文件高速文本检索，请使用 CodeSearcher 系列插件。');
+    }
+    return notes.length ? `[Query 机制摘要] ${notes.join(' ')}` : '';
+}
 async function queryCmd(args) {
     const { project, rootInfo } = projectOf(args);
+    let diagnostics = null;
     const value = await runTracked(signal => require('./queryRunner').runQuery({
         root: rootInfo.root, indexer: runtime.indexer, code: args.code, signal,
         timeoutMs: args.timeoutms === undefined ? undefined : Number(args.timeoutms),
+        onDiagnostics: diag => { diagnostics = diag; },
     }));
-    return textResult(JSON.stringify(value), { command: 'Query', projectId: project.id, value });
+    const note = formatQueryDiagnosticsNote(diagnostics, value);
+    const json = JSON.stringify(value);
+    return textResult(note ? `${json}\n\n${note}` : json, {
+        command: 'Query', projectId: project.id, value, ...(diagnostics ? { diagnostics } : {}),
+    });
 }
 
-async function bashCmd(args) {
-    if (runtime.bashEnabled !== true) throw new Error('BASH_DISABLED: host opt-in required');
+async function bashCmd(args, context) {
+    const trustedOptIn = Object.hasOwn(context ?? {}, 'allowBash') && context.allowBash === true;
+    if (runtime.bashEnabled !== true && !trustedOptIn) throw new Error('BASH_DISABLED: host opt-in required');
     if (runtime.autoConfigPath) throw new Error('BASH_MANAGED_HOST: use a dedicated independent workspace');
-    const { project, rootInfo } = projectOf(args, { write: true });
-    Writer.assertRootFree(store(), rootInfo.root);
-    const value = await runTracked(signal => require('./bashRunner').runBash({
-        root: rootInfo.root, script: args.script, workdir: args.workdir,
-        timeoutMs: args.timeoutms, maxBytes: args.maxbytes, executable: runtime.bashExecutable || undefined, signal,
+    const { project } = projectOf(args, { write: true });
+    const value = await withLock(project.id, () => runTracked(signal => {
+        // A queued writer must use the current writable root, not the one seen before waiting.
+        const { rootInfo } = projectOf(args, { write: true });
+        Writer.assertRootFree(store(), rootInfo.root);
+        return require('./bashRunner').runBash({
+            root: rootInfo.root, script: args.script, workdir: args.workdir,
+            timeoutMs: args.timeoutms, maxBytes: args.maxbytes, executable: runtime.bashExecutable || undefined, signal,
+        });
     }));
     const lines = [`Bash: ${value.status}${value.exitCode == null ? '' : ` (exit ${value.exitCode})`}`];
     if (value.error) lines.push(String(value.error.message || value.error.code));
@@ -2358,7 +2420,7 @@ const MUTATING_COMMANDS = new Set([
     'createfile', 'removefile', 'movefile', 'movecode', 'copycode', 'rollback',
 ]);
 
-async function processToolCall(rawArgs = {}, _executionContext = {}) {
+async function processToolCall(rawArgs = {}, executionContext = {}) {
     if (!rawArgs || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) {
         throw new Error(`${P} 无效的工具参数。`);
     }
@@ -2371,9 +2433,10 @@ async function processToolCall(rawArgs = {}, _executionContext = {}) {
         ? [runtime.tickets.get(A.str(args, 'ticketId', 'ticket'))?.projectId].filter(Boolean)
         : ['deleteprojects', 'restoreprojects', 'purgeprojects'].includes(command)
             ? projectIdsOf(args) : [args.projectid].filter(Boolean);
+    const invoke = () => command === 'bash' ? handler(args, executionContext) : handler(args);
     const result = MUTATING_COMMANDS.has(command)
-        ? await Writer.run(store(), ids, () => handler(args))
-        : await handler(args);
+        ? await Writer.run(store(), ids, invoke)
+        : await invoke();
     if (MUTATING_COMMANDS.has(command)) {
         const affectedIds = result?.details?.deleted || result?.details?.restored || result?.details?.purged || null;
         emitProjectChanged({
