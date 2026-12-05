@@ -1,6 +1,8 @@
 const INTERRUPT_BUTTON_HTML = '<svg class="chat-stop-glyph" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><rect x="3" y="3" width="10" height="10" rx="3" fill="currentColor"></rect></svg>';
 const QUEUE_SEND_FALLBACK_HTML = '<svg class="vcp-ui-icon lucide lucide-clock-arrow-up" xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" data-lucide="clock-arrow-up" data-vcp-icon="clock-arrow-up" focusable="false"><path d="M12 6v6l1.56.78"></path><path d="M13.227 21.925a10 10 0 1 1 8.767-9.588"></path><path d="m14 18 4-4 4 4"></path><path d="M18 22v-8"></path></svg>';
 
+const PARKED_LIGHT_DELAY_MS = 1500;
+
 function renderQueueSendIconHtml() {
     if (typeof window !== 'undefined' && typeof window.VCPIcons?.markup === 'function' && window.lucide?.icons?.ClockArrowUp) {
         return window.VCPIcons.markup('clock-arrow-up', { size: 20 });
@@ -33,10 +35,14 @@ export function createMainChatSendOwner({
     const cleanupListeners = [];
 
     let disposed = false;
+    let parkedLight = null;
     let inputEngaged = Boolean(
         inputElement && inputElement.ownerDocument?.activeElement === inputElement
     );
     let preservingButtonClick = false;
+    const stoppingMessageIds = new Set();
+    const inFlightInterruptIds = new Set();
+    let stoppingQueueScopeKey = null;
 
     const isFocusTargetButton = target => Boolean(
         target && button && (target === button || button.contains?.(target))
@@ -107,10 +113,35 @@ export function createMainChatSendOwner({
             : null;
     };
 
-    const updateFrameActivity = ({ messageId, context } = getCurrentProjection()) => {
-        if (disposed) return;
-        const parked = Boolean(messageId && isContextCurrent(context) && streamProjection?.isStreamFrameParked?.(messageId));
-        composerCard?.classList.toggle('has-parked-stream', parked);
+    const getParkedLightKey = ({ messageId, context }) => {
+        if (!messageId || !isContextCurrent(context) || !streamProjection?.isStreamFrameParked?.(messageId)) return null;
+        return JSON.stringify([context.groupId || context.agentId, context.topicId, messageId, context.streamOperationId]);
+    };
+
+    const clearParkedLight = () => {
+        if (parkedLight === null) return;
+        clearTimeout(parkedLight.timer);
+        parkedLight = null;
+        composerCard.classList.remove('has-parked-stream');
+    };
+
+    const updateFrameActivity = (projection = getCurrentProjection()) => {
+        if (disposed || !composerCard) return;
+        const key = getParkedLightKey(projection);
+        if (key === parkedLight?.key) return;
+        clearParkedLight();
+        if (key === null) return;
+
+        // Frame parking is immediate, but short token gaps must not restart the animation.
+        const candidate = { key, timer: setTimeout(() => {
+            if (disposed || parkedLight !== candidate) return;
+            if (getParkedLightKey(getCurrentProjection()) !== key) {
+                clearParkedLight();
+                return;
+            }
+            composerCard.classList.toggle('has-parked-stream', true);
+        }, PARKED_LIGHT_DELAY_MS) };
+        parkedLight = candidate;
     };
 
     const update = () => {
@@ -119,6 +150,16 @@ export function createMainChatSendOwner({
         updateFrameActivity(projection);
         const active = getInterruptibleMessage(projection);
         const activeQueue = active ? null : getActiveGroupQueueScope();
+        if (stoppingMessageIds.size > 0) {
+            for (const id of [...stoppingMessageIds]) {
+                const stillActive = active?.id === id
+                    || (typeof streamProjection?.isMessageActive === 'function' && streamProjection.isMessageActive(id) === true);
+                if (!stillActive) {
+                    stoppingMessageIds.delete(id);
+                    inFlightInterruptIds.delete(id);
+                }
+            }
+        }
         composerCard?.classList.toggle(
             'has-streaming-reply',
             Boolean((projection.messageId && isContextCurrent(projection.context)) || activeQueue)
@@ -128,9 +169,11 @@ export function createMainChatSendOwner({
         if (compacting) {
             button.disabled = false;
             button.classList.toggle('interrupt-mode', true);
+            button.classList.toggle('stopping-mode', false);
             button.classList.toggle('queue-send-mode', false);
             button.dataset.mode = 'compacting';
             button.dataset.queueSend = 'false';
+            button.dataset.stopping = 'false';
             button.setAttribute('aria-busy', 'true');
             button.setAttribute('aria-label', '中止上下文压缩');
             button.title = '上下文压缩中，点击中止压缩';
@@ -141,9 +184,16 @@ export function createMainChatSendOwner({
         const hasActiveRun = Boolean(active || activeQueue);
         const queueSend = Boolean(hasActiveRun && hasDraft() && isEditingDraft());
         const mode = hasActiveRun && !queueSend ? 'interrupt' : 'send';
+        const queueKey = activeQueue ? `${activeQueue.groupId}:${activeQueue.topicId}` : null;
+        const isStopping = Boolean(
+            mode === 'interrupt'
+            && ((active && stoppingMessageIds.has(active.id)) || (queueKey && stoppingQueueScopeKey === queueKey))
+        );
         button.dataset.mode = mode;
         button.dataset.queueSend = String(queueSend);
+        button.dataset.stopping = String(isStopping);
         button.classList.toggle('interrupt-mode', mode === 'interrupt');
+        button.classList.toggle('stopping-mode', isStopping);
         button.classList.toggle('queue-send-mode', queueSend);
         // The send control is the main-chat composer status surface. Keep its
         // busy state synchronized with the same interruptible-stream decision
@@ -154,10 +204,10 @@ export function createMainChatSendOwner({
             ? INTERRUPT_BUTTON_HTML
             : (queueSend ? renderQueueSendIconHtml() : defaultButtonHtml);
         button.title = mode === 'interrupt'
-            ? '中止回复'
+            ? (isStopping ? '正在中止回复…' : '中止回复')
             : (queueSend ? '回复进行中，点击加入发送队列（点击框外可切回停止）' : '发送消息/右键回复设置');
         button.setAttribute('aria-label', mode === 'interrupt'
-            ? '中止回复'
+            ? (isStopping ? '正在中止回复' : '中止回复')
             : (queueSend ? '回复进行中，加入发送队列' : '发送消息'));
         return true;
     };
@@ -168,9 +218,20 @@ export function createMainChatSendOwner({
         if (!activeMessage) {
             const activeQueue = getActiveGroupQueueScope();
             if (!activeQueue) return false;
-            const queueResult = typeof chatAPI?.interruptGroupChatQueue === 'function'
-                ? await chatAPI.interruptGroupChatQueue(activeQueue.groupId, activeQueue.topicId)
-                : { success: false, error: '群聊队列中止接口不可用。' };
+            const queueKey = `${activeQueue.groupId}:${activeQueue.topicId}`;
+            if (stoppingQueueScopeKey === queueKey) return true;
+            stoppingQueueScopeKey = queueKey;
+            update();
+            let queueResult = { success: false, error: '群聊队列中止接口不可用。' };
+            try {
+                if (typeof chatAPI?.interruptGroupChatQueue === 'function') {
+                    queueResult = await chatAPI.interruptGroupChatQueue(activeQueue.groupId, activeQueue.topicId);
+                }
+            } catch (error) {
+                queueResult = { success: false, error: error?.message || '未知错误' };
+            } finally {
+                if (stoppingQueueScopeKey === queueKey) stoppingQueueScopeKey = null;
+            }
             if (disposed) return false;
             clearGroupQueueActive?.(activeQueue.groupId, activeQueue.topicId);
             update();
@@ -181,6 +242,11 @@ export function createMainChatSendOwner({
             notify?.(`中止失败：${queueResult?.error || '未知错误'}`, 'error');
             return false;
         }
+        if (inFlightInterruptIds.has(activeMessage.id)) return true;
+        stoppingMessageIds.add(activeMessage.id);
+        inFlightInterruptIds.add(activeMessage.id);
+        update();
+
         const selected = selectedItemRef.get();
         const isGroup = activeMessage.isGroupMessage === true || selected?.type === 'group';
         if (!isGroup) {
@@ -201,37 +267,60 @@ export function createMainChatSendOwner({
             }
         }
         let result = { success: false, error: '无法发送中止请求。' };
-        if (isGroup) {
-            clearGroupQueueActive?.(
-                activeMessage.groupId || activeMessage.context?.groupId || selected?.id,
-                activeMessage.topicId || activeMessage.context?.topicId || topicIdRef.get()
-            );
-            result = typeof chatAPI?.interruptGroupRequest === 'function'
-                ? await chatAPI.interruptGroupRequest(activeMessage.id)
-                : { success: false, error: '群聊中止接口不可用。' };
-        } else if (typeof interruptHandler?.interrupt === 'function') {
-            result = await interruptHandler.interrupt(activeMessage.id);
-        }
-        if (disposed) return false;
-        if (result.success) {
-            notify?.('已发送中止信号。', 'success');
-            return true;
-        }
+        try {
+            try {
+                if (isGroup) {
+                    clearGroupQueueActive?.(
+                        activeMessage.groupId || activeMessage.context?.groupId || selected?.id,
+                        activeMessage.topicId || activeMessage.context?.topicId || topicIdRef.get()
+                    );
+                    result = typeof chatAPI?.interruptGroupRequest === 'function'
+                        ? await chatAPI.interruptGroupRequest(activeMessage.id)
+                        : { success: false, error: '群聊中止接口不可用。' };
+                } else if (typeof interruptHandler?.interrupt === 'function') {
+                    result = await interruptHandler.interrupt(activeMessage.id);
+                }
+            } catch (error) {
+                result = { success: false, error: error?.message || '中止请求异常。' };
+            }
+            if (disposed) {
+                stoppingMessageIds.delete(activeMessage.id);
+                return false;
+            }
+            if (result?.success) {
+                const stillActive = getInterruptibleMessage()?.id === activeMessage.id
+                    || (typeof streamProjection?.isMessageActive === 'function' && streamProjection.isMessageActive(activeMessage.id) === true);
+                if (!stillActive) {
+                    stoppingMessageIds.delete(activeMessage.id);
+                }
+                update();
+                notify?.('已发送中止信号。', 'success');
+                return true;
+            }
 
-        const localOutcome = await getAdapter()?.cancelStream?.(
-            activeMessage.id,
-            result.error || 'interrupt-request-failed'
-        );
-        if (disposed) return false;
-        // 中止请求可能要等好几秒，期间回答已经自己收尾；那时它不再是占位，不能删
-        if (!localOutcome && getInterruptibleMessage()?.id === activeMessage.id) {
-            streamProjection?.discardStreamingMessage?.(activeMessage.id);
-            historyRef.set(historyRef.get().filter(message => message?.id !== activeMessage.id));
-            messageRenderer?.removeMessageById?.(activeMessage.id, false);
+            const localOutcome = typeof getAdapter === 'function'
+                ? await getAdapter()?.cancelStream?.(
+                    activeMessage.id,
+                    result?.error || 'interrupt-request-failed'
+                )
+                : null;
+            if (disposed) {
+                stoppingMessageIds.delete(activeMessage.id);
+                return false;
+            }
+            // 中止请求可能要等好几秒，期间回答已经自己收尾；那时它不再是占位，不能删
+            if (!localOutcome && getInterruptibleMessage()?.id === activeMessage.id) {
+                streamProjection?.discardStreamingMessage?.(activeMessage.id);
+                historyRef.set(historyRef.get().filter(message => message?.id !== activeMessage.id));
+                messageRenderer?.removeMessageById?.(activeMessage.id, false);
+            }
+            stoppingMessageIds.delete(activeMessage.id);
+            update();
+            notify?.(`中止失败：${result?.error || '未知错误'}，已在本地停止。`, 'error');
+            return true;
+        } finally {
+            inFlightInterruptIds.delete(activeMessage.id);
         }
-        update();
-        notify?.(`中止失败：${result.error || '未知错误'}，已在本地停止。`, 'error');
-        return true;
     };
 
     if (inputElement && typeof inputElement.addEventListener === 'function') {
@@ -328,9 +417,14 @@ export function createMainChatSendOwner({
             disposed = true;
             preservingButtonClick = false;
             inputEngaged = false;
+            stoppingMessageIds.clear();
+            inFlightInterruptIds.clear();
+            stoppingQueueScopeKey = null;
+            button?.classList?.toggle?.('stopping-mode', false);
+            if (button?.dataset) button.dataset.stopping = 'false';
             while (cleanupListeners.length) cleanupListeners.pop()();
             composerCard?.classList.remove('has-streaming-reply');
-            composerCard?.classList.remove('has-parked-stream');
+            clearParkedLight();
         },
     });
 }

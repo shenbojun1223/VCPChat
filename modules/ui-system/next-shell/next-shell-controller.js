@@ -853,7 +853,7 @@
             isActive: () => {
                 const modal = document.getElementById('globalSettingsModal');
                 if (modal?.classList.contains('active') !== true) return false;
-                return !document.querySelector('.vcp-ui-modal-overlay, wa-dialog[open], .confirm-dialog-overlay.visible');
+                return !document.querySelector('.vcp-ui-modal-overlay, wa-dialog[open], .confirm-dialog-overlay.visible, [data-vcp-modal-shell="true"]');
             },
             close: () => {
                 if (typeof window.uiHelperFunctions?.closeModal !== 'function') return false;
@@ -947,6 +947,11 @@
             ),
         });
         creationController.mount(mountScope);
+        const stopWeather = window.VCPNextShell?.mountTopbarWeather?.(document.getElementById('nextUiWeather'), getDesktopApi());
+        if (stopWeather) {
+            if (mountScope) mountScope.own(stopWeather, 'next:topbar-weather', 'controller');
+            else mountAbortController.signal.addEventListener('abort', stopWeather, { once: true });
+        }
         mountNativeTooltipBridge(mountScope);
         syncDensity();
         observeSidebarWidth();

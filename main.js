@@ -1317,6 +1317,7 @@ if (!gotTheLock) {
                 // <webview> guests (side-pane browser) route their popups through modules/ipc/browserHandlers.js
                 if (contents.getType() === 'webview') return;
                 contents.setWindowOpenHandler(({ url }) => {
+                    if (contents.isOffscreen()) return { action: 'deny' };
                     if (url.startsWith('http:') || url.startsWith('https:')) {
                         shell.openExternal(url);
                         return { action: 'deny' };
@@ -1893,7 +1894,14 @@ if (!gotTheLock) {
 
         // open-rag-observer-window handler is registered once above and reuses openRagObserverWindow()
 
-        windowHandlers.initialize(mainWindow, openChildWindows);
+        windowHandlers.initialize(mainWindow, openChildWindows, {
+            getMainWindow: () => mainWindow,
+            hasActiveMainChatWork: () => Boolean(
+                topicAdmissionHost?.service?.hasActiveWork?.()
+                || groupChat.hasActiveGroupWork?.()
+                || require('./modules/ipc/gameHandlers').hasActiveGameWork?.()
+            ),
+        });
         forumHandlers.initialize({ USER_DATA_DIR }); // Initialize forum handlers
         memoHandlers.initialize({ USER_DATA_DIR }); // Initialize memo handlers
 
