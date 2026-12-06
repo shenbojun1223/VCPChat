@@ -123,11 +123,15 @@ class NativeDailyAuto {
             requestId:'checkpoint-'+crypto.randomUUID(),expectedRevision:row.revision});
         this.revision=result.revision;return result;
     }
+    hasOpenCapture(){
+        return !!this.reader.prepare("SELECT 1 FROM captures WHERE project_id=? AND status='open' LIMIT 1").get(this.local);
+    }
     async tick(){
         if(!this.writer){await this.activate();return}
         this.target(this.mappedTarget);
         if(performance.now()-this.lastRenew>=this.ttl/3){await this.writer.renew();this.lastRenew=performance.now();}
         if(this.dirty&&performance.now()-this.lastCheckpoint>=(this.cfg.checkpointMs??1000)){
+            if(this.hasOpenCapture())return; // Keep renewing and retain dirty until FinishCapture.
             await this.writer.checkpoint(()=>this.publish());
             this.dirty=false;this.lastCheckpoint=performance.now();
         }
@@ -148,7 +152,9 @@ class NativeDailyAuto {
     }
     async start(){await this.hub.identity();const s=await this.step();this.schedule();return s}
     async handoff(){
-        this.closing=true;clearTimeout(this.timer);need(this.phase==='writer'&&this.writer,'WRITE_LEASE_REQUIRED');
+        need(this.phase==='writer'&&this.writer,'WRITE_LEASE_REQUIRED');
+        need(!this.hasOpenCapture(),'OPEN_CAPTURE'); // Before cancelling renewals or detaching the daily facade.
+        this.closing=true;clearTimeout(this.timer);
         this.phase='draining';await this.hooks.detach();
         try{
             const released=await this.writer.handoff(()=>this.publish());
