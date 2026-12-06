@@ -459,12 +459,12 @@ function describeCandidates(idx, hits, symbols = null) {
     }));
 }
 
-/** 多处命中时按 pick / line 选择；都没有则返回 ambiguity。 */
-function chooseHits(idx, hits, step, symbols = null) {
+/** Inferred spans require a pick; only literal matches may use uniqueness or a line hint. */
+function chooseHits(idx, hits, step, elided, symbols = null) {
     const picks = parsePick(step.pick, hits.length);
     if (picks) return { chosen: picks.map(n => hits[n - 1]), note: null };
-    if (hits.length === 1) return { chosen: hits, note: null };
-    if (hasValue(step.line)) {
+    if (!elided && hits.length === 1) return { chosen: hits, note: null };
+    if (!elided && hasValue(step.line)) {
         const hint = Number(step.line);
         if (!Number.isInteger(hint)) throw new Error(`line 提示无效：“${step.line}”`);
         const best = [...hits].sort((a, b) => Math.abs(a.startLine - hint) - Math.abs(b.startLine - hint))[0];
@@ -555,7 +555,7 @@ function autoIndent(idx, after, skip = null) {
  * 返回 { edits:[...], note? } 或 { ambiguity:{...} }；错误以异常抛出。
  * step.raw=true 时 content 不做行号前缀剥除（插件内部搬运原文时使用）。
  */
-function planStep(idx, step, notes, drift, symbols = null) {
+function planStep(idx, step, notes, drift, symbols = null, recheckElisions = false) {
     const op = String(step.op || '').toLowerCase();
     const label = `步骤${step.step}`;
     const clean = (value, what) => (step.raw ? normalizeEol(value ?? '') : cleanText(value ?? '', notes, `${label} ${what}`));
@@ -607,8 +607,9 @@ function planStep(idx, step, notes, drift, symbols = null) {
         const replace = cleanText(step.replace ?? '', notes, `${label} replace`);
         const { hits, elided } = locateTarget(idx, target, drift);
         if (!hits.length) throw targetNotFound(idx, target);
-        const choice = chooseHits(idx, hits, step, symbols);
-        if (choice.ambiguity) return { ambiguity: choice.ambiguity };
+        const selection = recheckElisions && elided ? { ...step, pick: undefined } : step;
+        const choice = chooseHits(idx, hits, selection, elided, symbols);
+        if (choice.ambiguity) return { ambiguity: choice.ambiguity, elided: Boolean(elided) };
         const chosen = choice.chosen;
         let note;
         if (elided) {
@@ -623,6 +624,7 @@ function planStep(idx, step, notes, drift, symbols = null) {
             note = joinNotes(note, '已按实际缩进对齐 replace');
         }
         return {
+            elided: Boolean(elided),
             edits: chosen.map(h => {
                 let replacement;
                 if (h.wholeLines) {
@@ -659,7 +661,7 @@ function resolveBlock(original, spec = {}, options = {}) {
         const target = cleanText(spec.target, notes, '源 target');
         const { hits, elided } = locateTarget(idx, target, drift);
         if (!hits.length) throw targetNotFound(idx, target);
-        const choice = chooseHits(idx, hits, { ...spec, step: 1 }, symbols);
+        const choice = chooseHits(idx, hits, { ...spec, step: 1 }, elided, symbols);
         if (choice.ambiguity) return { status: 'ambiguous', ambiguity: choice.ambiguity, notes };
         if (choice.chosen.length !== 1) throw new Error('源代码块只能选择一处（pick 只给一个序号）');
         const hit = choice.chosen[0];
@@ -735,10 +737,12 @@ function runEditString(original, steps, options = {}) {
     const errors = [];
     const ambiguities = [];
     const planned = [];
+    const elidedSteps = [];
 
     steps.forEach((step, order) => {
         try {
-            const result = planStep(idx, step, notes, drift, symbols);
+            const result = planStep(idx, step, notes, drift, symbols, options.recheckElisions);
+            if (result.elided) elidedSteps.push(step.step);
             if (result.ambiguity) { ambiguities.push(result.ambiguity); return; }
             planned.push({ step, order, note: result.note, edits: result.edits.map(e => ({ ...e, step: step.step, order })) });
         } catch (error) {
@@ -770,7 +774,7 @@ function runEditString(original, steps, options = {}) {
     }
 
     if (ambiguities.length) {
-        return { status: 'ambiguous', ambiguities, errors, notes };
+        return { status: 'ambiguous', ambiguities, errors, notes, elidedSteps };
     }
     if (errors.length && mode === 'atomic') {
         return { status: 'error', errors, notes };
@@ -792,7 +796,7 @@ function runEditString(original, steps, options = {}) {
             note: p.note,
         };
     });
-    return { status: 'ok', text: newText, applied, errors, notes, changed: newText !== text };
+    return { status: 'ok', text: newText, applied, errors, notes, elidedSteps, changed: newText !== text };
 }
 
 module.exports = {

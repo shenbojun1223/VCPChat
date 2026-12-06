@@ -1361,7 +1361,7 @@ function renderErrors(errors) {
 function renderAmbiguity(file, ambiguities, ticketId, notes, extraNote) {
     const lang = T.languageOf(file.rel);
     const blocks = ambiguities.map(a => [
-        `### 步骤 ${a.step}：${a.kind === 'symbol' ? `符号 \`${a.query}\` 有 ${a.total} 处同名定义（只能单选）` : `target 共命中 ${a.total} 处`}${a.tooMany ? `（仅列出前 ${a.candidates.length} 处，建议${a.kind === 'symbol' ? '写更完整的限定名' : '加长 target'}或提供 line）` : ''}`,
+        `### 步骤 ${a.step}：${a.kind === 'symbol' ? `符号 \`${a.query}\` 有 ${a.total} 处同名定义（只能单选）` : `target 共命中 ${a.total} 处`}${a.tooMany ? `（仅列出前 ${a.candidates.length} 处，建议${a.kind === 'symbol' ? '写更完整的限定名' : '加长 target'}缩小范围后重发，或用 pick 确认已列候选）` : ''}`,
         ...a.candidates.map(c => `#### 候选 ${c.index} · L${c.startLine}-${c.endLine}${c.scope ? ` · in ${c.scope}` : ''}\n${T.markdownFence(c.context, lang)}`),
     ].join('\n'));
     const example = ambiguities.length === 1
@@ -1375,6 +1375,17 @@ function renderAmbiguity(file, ambiguities, ticketId, notes, extraNote) {
         notes.length ? `- 提示：${notes.join('；')}` : '',
         ...blocks,
     ].filter(Boolean).join('\n');
+}
+// 只投影公开字段；legacy 的 target 候选不携带证据类型，不推测 kind。
+function ticketAmbiguityResult(command, file, ambiguities, ticketId, notes, extraNote) {
+    const publicAmbiguities = ambiguities.map(({ step, total, kind, candidates }) => ({
+        step, total, ...(kind && { kind }),
+        candidates: candidates.map(({ index, startLine, endLine, scope }) => ({
+            index, startLine, endLine, ...(kind && { kind }), ...(scope && { scope }),
+        })),
+    }));
+    return textResult(renderAmbiguity(file, ambiguities, ticketId, notes, extraNote),
+        { command, status: 'ambiguous', ticketId, ambiguities: publicAmbiguities });
 }
 
 // ---------------- 符号步骤 → 行号步骤 ----------------
@@ -1496,7 +1507,7 @@ async function planEdit(file, text, steps, engineOpts) {
                 }
             }
         }
-        return { status: 'ambiguous', ambiguities, errors, notes };
+        return { status: 'ambiguous', ambiguities, errors, notes, elidedSteps: r.elidedSteps || [] };
     }
     if (r.status !== 'ok' || (errors.length && engineOpts.mode !== 'bestEffort')) return { status: 'error', errors, notes };
     return { ...r, errors, notes };
@@ -1508,34 +1519,54 @@ async function planEdit(file, text, steps, engineOpts) {
  */
 async function commitEdit(ctx, file, plan) {
     const s = store();
+    const ticket = plan.ticket;
+    // A queued ResolveEdit may have looked up this ticket before its predecessor retired it.
+    if (ticket && runtime.tickets.get(ticket.id) !== ticket) {
+        throw new Error(`${P} 票据 ${ticket.id} 不存在或已过期。请重新提交 EditCode。`);
+    }
     const disk = await readDisk(file.abs);
+    const stale = ticket && ticket.fileHash !== disk.hash;
+    const oldElisions = ticket?.elidedSteps || [];
+    const invalidate = () => {
+        runtime.tickets.consume(ticket.id);
+        throw new Error(`${P} 票据 ${ticket.id} 签发后文件已变化，无法完整重选原步骤。请用 ReadCode 查看最新内容后重新提交 EditCode。`);
+    };
+    if (!disk.exists && stale && oldElisions.length) invalidate();
     if (!disk.exists) throw new Error(`${P} 文件不存在：${file.rel}。新建请用 CreateFile。`);
-    const meta = decodeText(disk.buffer, file.rel);
+    let meta;
+    try { meta = decodeText(disk.buffer, file.rel); }
+    catch (error) {
+        if (stale && oldElisions.length) invalidate();
+        throw error;
+    }
     const notes = [];
     if (plan.parseNotes?.length) notes.push(...plan.parseNotes);
-    const drift = recordExternalDrift(ctx.project, file.rel, disk);
-    if (drift) notes.push(drift);
     const engineOpts = { mode: plan.mode, drift: plan.drift };
 
-    if (plan.ticket && plan.ticket.fileHash !== disk.hash) {
-        const probe = await planEdit(file, meta.text, plan.ticket.steps, engineOpts);
-        const expected = plan.ticket.signatures;
-        const same = probe.status === 'ambiguous'
-            && probe.ambiguities.length === Object.keys(expected).length
-            && probe.ambiguities.every(a => expected[a.step] === a.signature);
+    if (stale) {
+        const probe = await planEdit(file, meta.text, ticket.steps, { ...engineOpts, recheckElisions: true });
+        const candidates = probe.ambiguities || [];
+        const elidedSteps = probe.elidedSteps || [];
+        const same = !oldElisions.length && !elidedSteps.length && probe.status === 'ambiguous'
+            && candidates.length === Object.keys(ticket.signatures).length
+            && candidates.every(a => ticket.signatures[a.step] === a.signature);
         if (!same) {
-            if (probe.status === 'ambiguous' && !probe.errors.length) {
-                const ticketId = runtime.tickets.reissue(plan.ticket.id, {
-                    ...plan.ticket, fileHash: disk.hash, ambiguities: probe.ambiguities,
-                });
-                return textResult(renderAmbiguity(file, probe.ambiguities, ticketId, probe.notes, '票据签发后文件已变化，候选已更新，请重新选择'),
-                    { command: 'ResolveEdit', status: 'ambiguous', ticketId });
+            // If an old inferred step now resolves implicitly, a ticket for *other* steps cannot confirm it.
+            if (!candidates.length || probe.errors.length || !oldElisions.every(step => candidates.some(a => a.step === step))) {
+                invalidate();
             }
-            runtime.tickets.consume(plan.ticket.id);
-            throw new Error(`${P} 票据 ${plan.ticket.id} 签发后文件已变化，原歧义已不存在。请用 ReadCode 查看最新内容后重新提交 EditCode。`);
+            // Issue while the old ID is still reserved, then retire it before returning to the caller.
+            const ticketId = runtime.tickets.issue({ ...ticket, fileHash: disk.hash, ambiguities: candidates, elidedSteps });
+            runtime.tickets.consume(ticket.id);
+            return ticketAmbiguityResult('ResolveEdit', file, candidates, ticketId, probe.notes,
+                '票据签发后文件已变化，候选已更新，请重新选择');
         }
         notes.push('票据签发后文件有变化，但候选位置未变，按原选择执行');
     }
+
+    // A rejected/reissued selection must not create even an external history node.
+    const drift = recordExternalDrift(ctx.project, file.rel, disk);
+    if (drift) notes.push(drift);
 
     const result = await planEdit(file, meta.text, plan.steps, engineOpts);
     notes.push(...result.notes);
@@ -1546,15 +1577,16 @@ async function commitEdit(ctx, file, plan) {
                 `## ❌ EditCode 未写入 · \`${file.rel}\``,
                 '### 错误', renderErrors(result.errors),
                 `### 另有 ${result.ambiguities.length} 个步骤存在多处命中`,
-                '- 请先修正错误；歧义步骤可补 line（就近行号）或 pick（候选序号）后一并重发。',
+                '- 请先修正错误，再为歧义步骤指定 pick（候选序号）一并重发；省略范围必须用 pick 确认。',
             ].join('\n'), { command: 'EditCode', status: 'error', errors: result.errors });
         }
         const ticketId = runtime.tickets.issue({
             projectId: ctx.project.id, relPath: file.rel, fileHash: disk.hash, steps: plan.steps,
             mode: plan.mode, drift: plan.drift, revertOnSyntaxError: plan.revertOnSyntaxError,
-            reason: plan.reason, maid: plan.maid, todoId: plan.todoId, ambiguities: result.ambiguities,
+            reason: plan.reason, maid: plan.maid, todoId: plan.todoId,
+            ambiguities: result.ambiguities, elidedSteps: result.elidedSteps,
         });
-        return textResult(renderAmbiguity(file, result.ambiguities, ticketId, notes), { command: 'EditCode', status: 'ambiguous', ticketId });
+        return ticketAmbiguityResult('EditCode', file, result.ambiguities, ticketId, notes);
     }
 
     if (result.status === 'error') {
@@ -1626,6 +1658,16 @@ async function editCode(args) {
         ? { ...args, symbol: pathSymbol }
         : args;
     const steps = A.parseEditSteps(stepArgs);
+    // The legacy planner and its tickets consume `replace`; resolve the public aliases before either sees the steps.
+    for (const step of steps) {
+        if (step.op !== 'target') continue;
+        const content = String(step.content ?? '');
+        const replace = String(step.replace ?? '');
+        if (step.content !== undefined && step.replace !== undefined && content !== replace) {
+            throw new Error(`步骤${step.step} target 同时给了 content 与 replace 且内容不同；这次没有执行。`);
+        }
+        step.replace = step.content !== undefined ? content : replace;
+    }
     const todo = todoOf(ctx.project, args);
     return withLock(ctx.project.id, () => commitEdit(ctx, file, {
         ...editOptions(args), steps, reason, maid: maidOf(args), todoId: todo?.id ?? null, parseNotes: steps.notes,
@@ -1813,7 +1855,7 @@ function renderBlockAmbiguity(file, command, a, notes) {
     const lang = T.languageOf(file.rel);
     return [
         `## ⚠️ 源 target 共命中 ${a.total} 处，未执行 · \`${file.rel}\`${a.tooMany ? `（仅列出前 ${a.candidates.length} 处）` : ''}`,
-        `- 下一步：保留原参数，加 pick=候选序号（或 line=近似行号）重发 ${command}。`,
+        `- 下一步：保留原参数，加 pick=候选序号 重发 ${command}；省略范围必须用 pick 确认。`,
         notes.length ? `- 提示：${notes.join('；')}` : '',
         ...a.candidates.map(c => `#### 候选 ${c.index} · L${c.startLine}-${c.endLine}${c.scope ? ` · in ${c.scope}` : ''}\n${T.markdownFence(c.context, lang)}`),
     ].filter(Boolean).join('\n');
