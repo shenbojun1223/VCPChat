@@ -310,7 +310,19 @@ function cleanup() {
     runtime = null;
     stopActive(state);
     return enqueue(async () => {
-        await dispose(state);
+        try {
+            await dispose(state);
+        } catch (disposeError) {
+            try {
+                await ES.cleanup();
+            } catch {
+                // Neither the secondary failure nor its logger may mask OPEN_CAPTURE.
+                try {
+                    (state?.logger ?? console).warn('[ProjectForge] ES.cleanup also failed during native shutdown; preserving the original error.');
+                } catch { /* Logging is best-effort during shutdown. */ }
+            }
+            throw disposeError;
+        }
         await ES.cleanup();
     });
 }
