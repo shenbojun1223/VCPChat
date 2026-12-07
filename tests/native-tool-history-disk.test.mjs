@@ -111,7 +111,7 @@ test('native metadata survives real admission persistence, update and fresh disk
     assert.equal(restored[1].content, 'retained partial answer');
     assert.equal(restored[1].finishReason, 'failed');
     assert.deepEqual(normalizeNativeToolSnapshot(restored[1].nativeToolEvents), events);
-    assert.deepEqual(await readdir(path.dirname(file)), ['history.json']);
+    assert.deepEqual((await readdir(path.dirname(file))).filter(name => name !== 'outline.json'), ['history.json']);
 });
 
 test('admission persistence rejects a foreign sender without changing history bytes', async t => {

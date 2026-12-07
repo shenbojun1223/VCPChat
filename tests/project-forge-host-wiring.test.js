@@ -126,7 +126,8 @@ function quitFixture({ distributed = true, distributedError = null, forgeError =
     assert.ok(start >= 0 && end > start);
     const events = [], action = name => async () => { events.push(name); };
     const context = {
-        appQuitCleanupPromise: null, console: { log() {}, warn() {} },
+        appQuitCleanupPromise: null, mainWindow: null, console: { log() {}, warn() {} },
+        composerDraftStore: { setSnapshot() {}, persistOnExitSync() {} },
         historyWatcherLeases: { dispose: action('history-watchers') },
         getAgentMoodStore: () => ({ flush: action('agent-mood') }),
         appFeatures: { disposeAll: action('app-features') },

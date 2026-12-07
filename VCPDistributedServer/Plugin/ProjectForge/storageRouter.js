@@ -87,7 +87,7 @@ module.exports = function routeStorage(legacy) {
     };
     for (const name of Object.keys(legacy)) {
         if (name in api || typeof legacy[name] !== 'function') continue;
-        api[name] = (...args) => {
+        const invoke = (...args) => {
             // Reading status before initialize is not a storage selection.
             if (!selected && !closing && ['whenConfiguredReady', 'whenAutoResumeReady', 'catalogStatus', 'autoResumeStatus'].includes(name)) {
                 return legacy[name](...args);
@@ -100,6 +100,9 @@ module.exports = function routeStorage(legacy) {
             if (name === 'catalogStatus') return host.catalogStatus();
             return unavailable(name);
         };
+        api[name] = legacy[name].constructor?.name === 'AsyncFunction'
+            ? async (...args) => invoke(...args)
+            : invoke;
     }
     return api;
 };

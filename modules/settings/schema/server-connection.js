@@ -103,7 +103,7 @@ export const serverConnectionSection = section('server-connection', '服务器�
                 min: 30,
                 defaultValue: 60,
                 hint: '最短间隔为 30 秒。',
-                save: { valuePath: 'DesktopSyncIntervalSeconds', parse: 'int', min: 30, fallback: 60 },
+                save: { valuePath: 'DesktopSyncIntervalSeconds', parse: 'int', fallback: 60, transform: value => Math.max(30, value) },
             }),
             button('desktopSyncNowBtn', {
                 label: '立即同步',
