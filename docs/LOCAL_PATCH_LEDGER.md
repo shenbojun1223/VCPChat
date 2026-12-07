@@ -47,9 +47,9 @@
 - **本地新增支撑文件**：
   - `ProjectForgemodules/{projectforge-catalog-ui.js,projectforge-catalog-ui.css,projectforge-todos.js}`
   - `VCPDistributedServer/Plugin/ProjectForge/*`（49 份扩展模块）及 `tests/project-forge-*.test.*`
-- **回归验收命令（实测 92/92 PASS）**：
+- **回归验收命令（实测 113/113 PASS）**：
   ```powershell
-  node --test tests/project-forge-service.test.js tests/project-forge-legacy-elision-confirmation.test.cjs tests/project-forge-native-capture-handoff.test.cjs tests/project-forge-native-host-cleanup-errors.test.cjs tests/project-forge-native-handoff.test.cjs tests/project-forge-autoresume.test.js tests/workspace-startup-ready.test.js
+  node --test tests/project-forge-service.test.js tests/project-forge-host-wiring.test.js tests/project-forge-cleanup-order.test.cjs tests/project-forge-legacy-elision-confirmation.test.cjs tests/project-forge-native-capture-handoff.test.cjs tests/project-forge-native-host-cleanup-errors.test.cjs tests/project-forge-native-handoff.test.cjs tests/project-forge-autoresume.test.js tests/workspace-startup-ready.test.js
   ```
 
 ---
@@ -90,7 +90,7 @@
   - `modules/chat/nativeToolEvents.js`
 - **回归验收命令**：
   ```powershell
-  node --test tests/large-message-guard.test.mjs tests/lazy-tool-render-budget.test.mjs tests/native-tool-events.test.mjs tests/native-tool-cards.test.mjs tests/native-tool-sync-boundary.test.js tests/message-renderer-tool-cards.test.mjs tests/stream-manager-terminal-cleanup.test.js tests/tool-data-html-fallback.test.mjs
+  node --test tests/large-message-guard.test.mjs tests/lazy-tool-render-budget.test.mjs tests/native-tool-events.test.mjs tests/native-tool-cards.test.mjs tests/native-tool-history-disk.test.mjs tests/native-tool-sync-boundary.test.js tests/message-renderer-tool-cards.test.mjs tests/stream-manager-terminal-cleanup.test.js tests/tool-data-html-fallback.test.mjs
   ```
 
 ---
@@ -132,7 +132,7 @@
   - `modules/ui-system/side-pane/{tab-types/usage-monitor.js,usageMonitorSideProvider.js}`
 - **回归验收命令**：
   ```powershell
-  node --test tests/usage-monitor-side-pane.test.js tests/usage-monitor-diagnostics.test.js tests/ui-manager-optional-clock.test.cjs tests/settings-autosave-coordinator.test.mjs tests/agent-config-replacement.test.cjs tests/preload-registry.test.js tests/overlay-coordinator.test.js && node scripts/test-ui-system.mjs && node scripts/check-chat-kernel-consumers.mjs
+  node --test tests/usage-monitor-side-pane.test.js tests/usage-monitor-diagnostics.test.js tests/ui-manager-optional-clock.test.cjs tests/settings-autosave-coordinator.test.mjs tests/settings-value-golden.test.mjs tests/agent-config-replacement.test.cjs tests/preload-registry.test.js tests/overlay-coordinator.test.js && node scripts/test-ui-system.mjs && node scripts/check-chat-kernel-consumers.mjs
   ```
 
 ---
@@ -175,17 +175,13 @@
 
 ---
 
-## 三、存量已知失败基线（截至 `006212d8`，合并时勿误判为新回归）
+## 三、存量已知失败基线（合并时勿误判为新回归）
 
-以下失败在 `2026-12-07` 减法与 EOL 治理前即已存在于基线 `006212d8`（均属上游演进后旧断言/生成件漂移），后续安排单独治理：
+此前基线 `006212d8` 的 4 项客户端单测失败（`project-forge-host-wiring`、`project-forge-cleanup-order`、`native-tool-history-disk`、`settings-value-golden`）已于 `2026-12-07` 全部修复转绿并回纳上述 C1/C3/C5 验收命令；目前仅余上游契约生成件漂移 1 项：
 
 | 测试 / 检查项 | 存量现象 | 根因备注 |
 |---|---|---|
-| `tests/project-forge-host-wiring.test.js` | 4/16 fail | `performQuitCleanup` VM 夹具缺少上游新增的 `composerDraftStore` 注入 |
-| `tests/project-forge-cleanup-order.test.cjs` | 1/5 fail | `storageRouter.js` 抛出 `FORGE_CLEANUP_IN_PROGRESS` |
-| `tests/native-tool-history-disk.test.mjs` | 1/2 fail | 话题目录新增上游 `outline.json`，严格数组相等断言仍只期望 `['history.json']` |
-| `tests/settings-value-golden.test.mjs` | 2/11 fail | `DesktopSyncIntervalSeconds` 新旧收集器默认值不一致（`30` vs `60`） |
-| `scripts/check-chat-contracts.mjs` | stale / 11 unregistered | `chat-event-graph.json` 与 `chat-kernel-consumer-report.json` 落后于当前源码，需单独批处理刷新 |
+| `scripts/check-chat-contracts.mjs` | stale / 9 undiscovered | `chat-event-graph.json` 与 `chat-kernel-consumer-report.json` 落后于上游近期重构（含 `scholar.mjs` 等），重生成会跨目录产生大量噪声，待下次合上游时集中刷新 |
 
 ---
 
