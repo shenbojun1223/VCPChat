@@ -1073,13 +1073,13 @@
     "dynamicSites": [
       {
         "file": "modules/ui-system/next-shell/next-shell-controller.js",
-        "line": 98,
+        "line": 96,
         "kind": "custom-event-listener",
         "match": "target.addEventListener(type"
       },
       {
         "file": "modules/ui-system/next-shell/next-shell-controller.js",
-        "line": 285,
+        "line": 283,
         "kind": "custom-event-listener",
         "match": "target.addEventListener(type"
       }
@@ -1501,38 +1501,6 @@
     ],
     "evidence": [
       "Source review during desktop-pet rebase onto upstream d068f8d33."
-    ]
-  },
-  {
-    "id": "source.dynamic.modules.aicodeworkerdrawer",
-    "kind": "source-review",
-    "owner": "modules/AICodeWorkerDrawer.js",
-    "status": "reviewed",
-    "dynamic": true,
-    "review": "Drawer DOM and card listener adapters use module-local UI event types, with corresponding disposer lists. The store action-result event uses the shared exported event name or its local fallback and is unsubscribed with the same expression on teardown.",
-    "dynamicSites": [
-      {
-        "file": "modules/AICodeWorkerDrawer.js",
-        "line": 314,
-        "kind": "custom-event-listener",
-        "match": "target.addEventListener(type"
-      },
-      {
-        "file": "modules/AICodeWorkerDrawer.js",
-        "line": 323,
-        "kind": "custom-event-listener",
-        "match": "this.store.addEventListener(globalObject.AICodeWorkerStoreActionResultEvent || ACTION_RESULT_EVENT"
-      },
-      {
-        "file": "modules/AICodeWorkerDrawer.js",
-        "line": 541,
-        "kind": "custom-event-listener",
-        "match": "target.addEventListener(type"
-      }
-    ],
-    "evidence": [
-      "tests/aicodeworker-drawer.test.cjs",
-      "tests/aicodeworker-drawer-shell.test.cjs"
     ]
   },
   {

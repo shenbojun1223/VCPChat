@@ -119,16 +119,12 @@ test("preload registry assigns desktop sync only to the chat role", () => {
   }
 });
 
-test("new preload adapters preserve deletion intent and WorkerPanel commands", async () => {
+test("new preload adapters preserve deletion intent and omit retired WorkerPanel APIs", async () => {
   const { exposed, calls } = loadPreload("preloads/chat.js");
   const options = { deletedMessageIds: ["message-1"], deletedAt: 123 };
   await exposed.chatAPI.saveChatHistory("agent", "topic", [], options);
   await exposed.chatAPI.saveGroupChatHistory("group", "topic", [], options);
   assert.deepEqual(calls.map(call => call.args[3]), [options, options]);
-  exposed.chatAPI.connectWorkerPanel("ws://worker", "key");
-  exposed.chatAPI.queryWorkerJob("job-1", "trace");
-  assert.deepEqual(JSON.parse(JSON.stringify(calls.slice(2))), [
-    { kind: "send", channel: "connect-worker-panel", args: [{ url: "ws://worker", key: "key" }] },
-    { kind: "send", channel: "query-worker-job", args: [{ jobId: "job-1", traceMode: "trace" }] },
-  ]);
+  assert.equal(exposed.chatAPI.connectWorkerPanel, undefined);
+  assert.equal(exposed.chatAPI.queryWorkerJob, undefined);
 });
