@@ -362,7 +362,7 @@
     "dynamicSites": [
       {
         "file": "modules/event-listeners.js",
-        "line": 39,
+        "line": 41,
         "kind": "custom-event-listener",
         "match": "target?.addEventListener?.(type"
       }
@@ -488,7 +488,7 @@
     "dynamicSites": [
       {
         "file": "modules/ipc/sourceHandlers.js",
-        "line": 34,
+        "line": 179,
         "kind": "event-listener",
         "match": "ipcMain.handle(channel"
       }
@@ -626,19 +626,19 @@
     "dynamicSites": [
       {
         "file": "modules/messageRenderer.js",
-        "line": 776,
+        "line": 785,
         "kind": "custom-event-listener",
         "match": "target.addEventListener(type"
       },
       {
         "file": "modules/messageRenderer.js",
-        "line": 2291,
+        "line": 2555,
         "kind": "custom-event-listener",
         "match": "target.addEventListener(type"
       },
       {
         "file": "modules/messageRenderer.js",
-        "line": 3112,
+        "line": 3411,
         "kind": "custom-event-listener",
         "match": "target.addEventListener(type"
       }
@@ -745,13 +745,13 @@
       },
       {
         "file": "modules/settingsManager.js",
-        "line": 2359,
+        "line": 2360,
         "kind": "custom-event-listener",
         "match": "element.addEventListener(eventName"
       },
       {
         "file": "modules/settingsManager.js",
-        "line": 2389,
+        "line": 2390,
         "kind": "custom-event-listener",
         "match": "systemPromptContainer.addEventListener(eventName"
       }
@@ -1589,6 +1589,44 @@
       { "file": "modules/ipc/musicHandlers.js", "line": 264, "kind": "event-listener", "match": "musicWindow.on(eventName" },
       { "file": "modules/renderer/animationMountController.js", "line": 109, "kind": "custom-event-listener", "match": "target.addEventListener(type" },
       { "file": "modules/services/topicMessageAdmissionHost.js", "line": 84, "kind": "event-listener", "match": "ipcMain.handle(channel" }
+    ]
+  },
+  {
+    "id": "source.dynamic.modules.renderer.mainchatsendowner",
+    "kind": "source-review",
+    "owner": "modules/renderer/mainChatSendOwner.js",
+    "status": "reviewed",
+    "dynamic": true,
+    "review": "Composer focus/pointer listener adapter binds fixed module-local DOM event names (focusin, focusout, pointerdown, blur, pointerup, pointercancel) on input, button and ownerDocument, recording every removeEventListener callback in cleanupListeners drained by dispose().",
+    "dynamicSites": [
+      {
+        "file": "modules/renderer/mainChatSendOwner.js",
+        "line": 329,
+        "kind": "custom-event-listener",
+        "match": "target.addEventListener(type"
+      }
+    ],
+    "evidence": [
+      "tests/main-chat-send-owner.test.mjs"
+    ]
+  },
+  {
+    "id": "source.dynamic.modules.scholar.scholar",
+    "kind": "source-review",
+    "owner": "modules/scholar/scholar.mjs",
+    "status": "reviewed",
+    "dynamic": true,
+    "review": "Standalone Scholar window page event wiring helper binds fixed DOM event literals (click, submit, change) to static page element IDs once at module initialization and catches handler errors into the page notice bar.",
+    "dynamicSites": [
+      {
+        "file": "modules/scholar/scholar.mjs",
+        "line": 1456,
+        "kind": "custom-event-listener",
+        "match": "el(id).addEventListener(event"
+      }
+    ],
+    "evidence": [
+      "Source review at upstream df8065f0; standalone scholar window static DOM bindings."
     ]
   }
 ]
