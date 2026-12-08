@@ -172,16 +172,19 @@
   - `scripts/{check-chat-kernel-consumers.mjs,test-electron-ui-apps-smoke.mjs,test-ui-system.mjs}`
   - `docs/contracts/chat-contracts.json`
 - **本地新增辅助脚本**：`scripts/chat-production-files.mjs`、`scripts/test-forge-{catalog,code,engineering,subagents}-window.cjs`、`scripts/test-native-tool-display-electron.mjs`。
+- **契约门禁验收命令**：
+  ```powershell
+  node scripts/check-chat-contracts.mjs && node scripts/run-chat-contract-invariants.mjs && node scripts/test-chat-contract-invalid.mjs && node --test tests/chat-event-contract.test.mjs tests/chat-event-graph.test.mjs
+  ```
 
 ---
 
 ## 三、存量已知失败基线（合并时勿误判为新回归）
 
-此前基线 `006212d8` 的 4 项客户端单测失败（`project-forge-host-wiring`、`project-forge-cleanup-order`、`native-tool-history-disk`、`settings-value-golden`）已于 `2026-12-07` 全部修复转绿并回纳上述 C1/C3/C5 验收命令；目前仅余上游契约生成件漂移 1 项：
-
-| 测试 / 检查项 | 存量现象 | 根因备注 |
-|---|---|---|
-| `scripts/check-chat-contracts.mjs` | stale / 9 undiscovered | `chat-event-graph.json` 与 `chat-kernel-consumer-report.json` 落后于上游近期重构（含 `scholar.mjs` 等），重生成会跨目录产生大量噪声，待下次合上游时集中刷新 |
+**当前存量失败基线已清零（0 项）**：
+- 此前基线 `006212d8` 的 4 项客户端单测失败（`project-forge-host-wiring`、`project-forge-cleanup-order`、`native-tool-history-disk`、`settings-value-golden`）已于 `2026-12-07` 修复转绿（`ae6f631c`）并回纳 C1/C3/C5 验收命令。
+- 此前最后 1 项存量红灯 `scripts/check-chat-contracts.mjs` 已于 `2026-12-08` 刷新修复转绿：校准 4 份既有 `source-review` 动态站点行号、补录 `mainChatSendOwner.js:329` 与 `scholar.mjs:1456` 源码审查记录并重新生成 `docs/contracts/generated/chat-event-graph.json`（`74 registered contracts, 1085 generated events, 0 undiscovered`）。
+- 注：`scripts/check-chat-evidence.mjs` 中的第 8 项 `test-built-artifact-smoke.mjs` 依赖本机 `cargo` 重新编译 Rust 产物，未安装 Rust 工具链的机器单独跑契约与快照门禁即可。
 
 ---
 
